@@ -1,0 +1,32 @@
+# x-lib-audio
+
+Audio for [x-lang](https://github.com/jonruttan/x-lang), written in x: sound
+files read as the samples x/audio/mixer plays. AIFF and AIFF-C so far, with
+FLAC, Ogg Vorbis and MP3 to follow.
+
+x-lib-audio holds the bundle `audio`. It is a library: it has modules and no
+entry, so there is nothing to start with `x -l`. A program imports what it
+uses.
+
+```x
+(import audio/aiff)
+(Aiff decode bytes 0 length)
+```
+
+## Modules
+
+| Module | Class | |
+|---|---|---|
+| `audio/aiff` | `Aiff` | AIFF and AIFF-C files: integer PCM of 1 to 32 bits, big- or little-endian (`sowt`), and `fl32`/`fl64` floating point, with the sustain loop and base note |
+
+Every decoder answers what x-lang's `(Wav decode)` answers,
+`(RATE FRAMES PCM LOOP ROOT)`: the sound as one channel of signed 16-bit
+little-endian samples, each frame the mean of its channels; the loop as
+`(START END)`, `END` past its last frame; and the MIDI note the sound is at.
+Either is nil when the file names none.
+
+## Tests
+
+```sh
+make test X=/path/to/x
+```
