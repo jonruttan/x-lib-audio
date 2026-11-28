@@ -136,22 +136,22 @@
 ;
 ; Frames F to N written to byte address O as one channel of signed 16-bit
 ; little-endian samples, read from byte address P at byte AT: each frame
-; CH samples of W bytes, their top byte at HI and the next at LO, or, EIGHT
-; 1, one byte; their sum ACC, from channel C, times RECIP 65536ths, 65536
+; CH samples of W bytes, their top byte at HI and the next at LO, or, LO
+; -1, one byte; their sum ACC, from channel C, times RECIP 65536ths, 65536
 ; over CH, is the frame.  An integer form (x/tool/word-form), run pure, or
 ; compiled once it agrees.
 (def %int-form
-  (lit (fn (self o p f n c ch w hi lo eight acc at recip)
+  (lit (fn (self o p f n c ch w hi lo acc at recip)
     (if (< f n)
       (if (< c ch)
-        (self o p f n (+ c 1) ch w hi lo eight
+        (self o p f n (+ c 1) ch w hi lo
               (+ acc (- (+ (<< (%mem-byte-ref-at p (+ at hi)) 8)
-                           (if (= eight 1) 0 (%mem-byte-ref-at p (+ at lo))))
+                           (if (< lo 0) 0 (%mem-byte-ref-at p (+ at lo))))
                         (<< (& (%mem-byte-ref-at p (+ at hi)) 128) 9)))
               (+ at w) recip)
         (do (%mem-byte-set-at! o (+ f f) (*>> acc recip 16))
             (%mem-byte-set-at! o (+ (+ f f) 1) (>> (*>> acc recip 16) 8))
-            (self o p (+ f 1) n 0 ch w hi lo eight 0 at recip)))
+            (self o p (+ f 1) n 0 ch w hi lo 0 at recip)))
       0))))
 
 (def %int-pure (word-form-pure %int-form))
@@ -176,17 +176,17 @@
 (def %int-trial
   (fn (_ k ch w be)
     (def src (%trial-bytes 12345))
-    (def out (str-make 160))
     (def frames (int/ 256 (int* ch w)))
-    (k (%addr out) (%addr src) 0 frames 0 ch w (if (int= be 1) 0 (int- w 1)) (if (int= be 1) 1 (int- w 2))
-       (if (int= w 1) 1 0) 0 0 (int/ 65536 ch))
+    (def out (str-make (int+ (int* 2 frames) 1)))
+    (k (%addr out) (%addr src) 0 frames 0 ch w (if (int= be 1) 0 (int- w 1))
+       (match ((int= w 1) -1) ((int= be 1) 1) (#t (int- w 2))) 0 0 (int/ 65536 ch))
     (%written out frames)))
 
 (def %int-agrees?
   (fn (_ engine)
     (List all? (fn (_ t) (equal? (%int-trial %int-pure (first t) (List ref 1 t) (List ref 2 t))
                                  (%int-trial (first engine) (first t) (List ref 1 t) (List ref 2 t))))
-               (list (list 2 1 1) (list 1 2 1) (list 1 2 0) (list 3 3 1) (list 2 4 0)))))
+               (list (list 2 1 1) (list 2 1 0) (list 1 2 1) (list 1 2 0) (list 3 3 1) (list 2 4 0)))))
 
 (def %int-entry ())
 
@@ -274,8 +274,8 @@
 (def %float-trial
   (fn (_ k ch w)
     (def src (%float-trial-bytes w 12345))
-    (def out (str-make 160))
     (def frames (int/ 256 (int* ch w)))
+    (def out (str-make (int+ (int* 2 frames) 1)))
     (k (%addr out) (%addr src) (%addr (str-make 16)) 0 frames 0 ch w 0 0)
     (%written out frames)))
 
@@ -321,8 +321,8 @@
       (do (when (int< 4095 frames) (guard (_ ()) (%int-jit!)))
           (%k-int (%addr out) from 0 frames 0 channels width
                   (if (eq? kind (lit be)) 0 (int- width 1))
-                  (if (eq? kind (lit be)) 1 (int- width 2))
-                  (if (int= width 1) 1 0) 0 0 (int/ 65536 channels))))
+                  (match ((int= width 1) -1) ((eq? kind (lit be)) 1) (#t (int- width 2)))
+                  0 0 (int/ 65536 channels))))
     out))
 
 ; The markers of the MARK chunk among CHUNKS of the file at P: ((ID .
