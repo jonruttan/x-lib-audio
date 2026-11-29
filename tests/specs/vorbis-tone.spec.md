@@ -15,7 +15,7 @@ is 4399 or 4400.
 
 ```x
 (do (import audio/vorbis)
-  ((fn (_ f) ((fn (_ d) ((fn (_ r) (if (< 4398 r) (< r 4401) #f)) (%spec-rises (List ref 2 d) (List ref 1 d)))) (Vorbis decode (first f) 0 (rest f))))
+  ((fn (_ f) ((fn (_ d) ((fn (_ r) (if (< 4398 r) (< r 4401) #f)) (%spec-rises (List ref 2 d) 0 (List ref 1 d)))) (Vorbis decode (first f) 0 (rest f))))
    (%spec-file "tests/fixtures/vorbis/sine-440.ogg")))
 ```
 ---
