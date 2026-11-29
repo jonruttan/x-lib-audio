@@ -38,16 +38,16 @@
     ((fn (_ v) (if (< v 32768) v (- v 65536)))
      (+ (str-byte-ref pcm (* 2 i)) (* 256 (str-byte-ref pcm (+ 1 (* 2 i))))))))
 
-; How many times the N samples of PCM rise through zero.  The walks here
-; make garbage a sample, so each collects as it goes.
+; How many times samples FROM to TO (not TO) of PCM rise through zero.  The
+; walks here make garbage a sample, so each collects as it goes.
 (def %spec-rises
-  (fn (_ pcm n)
+  (fn (_ pcm from to)
     ((fn (self i prev count)
-       (if (< i n)
+       (if (< i to)
          ((fn (_ s) (when (= (int& i 32767) 0) (Heap collect)) (self (+ i 1) s (if (< prev 0) (if (< s 0) count (+ count 1)) count)))
           (%spec-sample pcm i))
          count))
-     0 0 0)))
+     from 0 0)))
 
 ; The frames among the N samples of PCM where a sound starts: a sample past
 ; LEVEL either way after GAP frames that were not.
