@@ -1,4 +1,4 @@
-; aiff.x -- Aiff: AIFF and AIFF-C files read in pure x-lang.
+; aiff.x -- Aiff: AIFF and AIFF-C files read and written in pure x-lang.
 ;
 ; An AIFF file is an IFF file: "FORM", its size, "AIFF" or "AIFC", then
 ; chunks, each a four-byte id, a 32-bit big-endian size and that many
@@ -23,6 +23,10 @@
 ; rounded down; an integer sample its top 16 bits, a floating-point one
 ; times 32768, held to -32768 to 32767, a NaN 0.  Anything else raises a
 ; label 'value naming what was wrong.
+;
+; Written, a sound in that form becomes a file of one channel: an AIFF file
+; of 16-bit integers, or an AIFF-C file of singles; its loop and root note
+; go in the MARK and INST chunks.
 (module audio/aiff)
 
 (import x/tool/compiled)
@@ -359,8 +363,197 @@
                ((fn (_ note) (if (int< note 128) note ())) (%u8 p i))))
        (List ref 1 c)))))
 
+; --- Writing ---------------------------------------------------------------
+;
+; A file is written as the reader reads one: "FORM", the size of what
+; follows, then "AIFF" for 16-bit integers or "AIFC" for floating point.
+; An AIFF-C file starts with the FVER chunk, whose timestamp, 0xA2805140,
+; names the draft of 1991, and its COMM chunk names fl32 with an empty name.  A loop
+; goes in a MARK chunk of two markers, 1 at its start and 2 at its end, and
+; the INST chunk names them as its forward sustain loop; the INST chunk
+; also carries the root note.  The SSND chunk comes last, its offset and
+; block size 0.
+
+; N as W bytes, big-endian, at byte AT of P.
+(def %put!
+  (fn (_ p at n w)
+    ((fn (self i v) (when (int< 0 i) (do (ptr-set! p (int+ at (int- i 1)) (int& v 255) 1) (self (int- i 1) (int>> v 8)))))
+     w n)))
+
+; The four bytes of ID at byte AT of P.
+(def %put-id!
+  (fn (_ p at id)
+    ((fn (self k) (when (int< k 4) (do (ptr-set! p (int+ at k) (char->int (str-byte-ref id k)) 1) (self (int+ k 1)))))
+     0)))
+
+; RATE, 1 to 2^30 - 1, as the 80-bit extended number at byte AT of P: the
+; exponent E of its top bit, biased by 16383, then a 64-bit mantissa whose
+; top bit is that one.  M is the rate shifted so that bit is bit 30, which
+; any word holds; the mantissa's first four bytes are M shifted one more,
+; the rest 0.
+(def %put-rate!
+  (fn (_ p at rate)
+    (def e ((fn (self k) (if (int< rate (int<< 1 (int+ k 1))) k (self (int+ k 1)))) 0))
+    (def m (int<< rate (int- 30 e)))
+    (%put! p at (int+ 16383 e) 2)
+    (ptr-set! p (int+ at 2) (int>> m 23) 1)
+    (ptr-set! p (int+ at 3) (int& (int>> m 15) 255) 1)
+    (ptr-set! p (int+ at 4) (int& (int>> m 7) 255) 1)
+    (ptr-set! p (int+ at 5) (int& (int<< m 1) 255) 1)
+    (%put! p (int+ at 6) 0 4)))
+
+; Frames F to N of one channel of signed 16-bit little-endian samples at
+; byte address P, written to byte address O big-endian.
+(def %swap-form
+  (lit (fn (self o p f n)
+    (if (< f n)
+      (do (%mem-byte-set-at! o (+ f f) (%mem-byte-ref-at p (+ (+ f f) 1)))
+          (%mem-byte-set-at! o (+ (+ f f) 1) (%mem-byte-ref-at p (+ f f)))
+          (self o p (+ f 1) n))
+      0))))
+
+; As the swap form, each sample over 32768 as a big-endian single: exact,
+; so reading the file back gives the samples written.  The single is put
+; at the scratch bytes at S, then turned around into O.
+(def %single-form
+  (lit (fn (self o p s f n)
+    (if (< f n)
+      (do (f32-set! s 0 (f/ (i->f (- (+ (%mem-byte-ref-at p (+ f f)) (<< (%mem-byte-ref-at p (+ (+ f f) 1)) 8))
+                                     (<< (& (%mem-byte-ref-at p (+ (+ f f) 1)) 128) 9)))
+                            (i->f 32768)))
+          (%mem-byte-set-at! o (<< f 2) (%mem-byte-ref-at s 3))
+          (%mem-byte-set-at! o (+ (<< f 2) 1) (%mem-byte-ref-at s 2))
+          (%mem-byte-set-at! o (+ (<< f 2) 2) (%mem-byte-ref-at s 1))
+          (%mem-byte-set-at! o (+ (<< f 2) 3) (%mem-byte-ref-at s 0))
+          (self o p s (+ f 1) n))
+      0))))
+
+(def %swap-pure (word-form-pure %swap-form))
+(def %k-swap %swap-pure)
+(def %single-pure ())
+(def %k-single ())
+
+; The encode kernel K on 32 frames of trial bytes, floating point when
+; SINGLE?: the bytes it writes, as a list of their values.
+(def %encode-trial
+  (fn (_ k single?)
+    (def src (%trial-bytes 54321))
+    (def out (str-make 129))
+    (if single? (k (%addr out) (%addr src) (%addr (str-make 16)) 0 32) (k (%addr out) (%addr src) 0 32))
+    ((fn (self i acc) (if (int< i (if single? 128 64)) (self (int+ i 1) (pair (int& (ptr-ref (str->ptr out) i 1) 255) acc)) acc)) 0 ())))
+
+(def %swap-agrees? (fn (_ engine) (equal? (%encode-trial %swap-pure #f) (%encode-trial (first engine) #f))))
+(def %single-agrees? (fn (_ engine) (equal? (%encode-trial %single-pure #t) (%encode-trial (first engine) #t))))
+
+(def %swap-entry ())
+(def %single-entry ())
+
+; The encode kernel for SINGLE? or 16-bit samples: the float one made pure
+; on the first floating-point file written; either compiled the first
+; time a long sound is written, where the toolchain has a backend and it
+; agrees.
+(def %encode-ready!
+  (fn (_ single? frames)
+    (when (if single? (null? %single-pure) #f)
+      (set! %single-pure (word-form-pure %single-form))
+      (set! %k-single %single-pure))
+    (when (int< 4095 frames)
+      (guard (_ ())
+        (if single?
+          (when (null? %single-entry)
+            (set! %single-entry
+              (Compiled make-on-demand (lit aiff-single) (list %single-pure)
+                (fn (_)
+                  (import x/tool/word-form-jit)
+                  ((prim-ref (lit word-form) (lit jit-make)) (list %single-form) %single-agrees?))
+                (fn (_ ks) (set! %k-single (first ks))))))
+          (when (null? %swap-entry)
+            (set! %swap-entry
+              (Compiled make-on-demand (lit aiff-swap) (list %swap-pure)
+                (fn (_)
+                  (import x/tool/word-form-jit)
+                  ((prim-ref (lit word-form) (lit jit-make)) (list %swap-form) %swap-agrees?))
+                (fn (_ ks) (set! %k-swap (first ks)))))))
+        ((fn (_ entry) (when (eq? (entry state) (lit interpreted)) (entry compile!)))
+         (if single? %single-entry %swap-entry))))))
+
+; The MARK chunk at byte AT of P: markers 1 and 2 at LOOP's start and end,
+; each with an empty name.
+(def %put-mark!
+  (fn (_ p at loop)
+    (%put-id! p at "MARK")
+    (%put! p (int+ at 4) 18 4)
+    (%put! p (int+ at 8) 2 2)
+    (%put! p (int+ at 10) 1 2)
+    (%put! p (int+ at 12) (first loop) 4)
+    (%put! p (int+ at 16) 0 2)
+    (%put! p (int+ at 18) 2 2)
+    (%put! p (int+ at 20) (first (rest loop)) 4)
+    (%put! p (int+ at 24) 0 2)))
+
+; The INST chunk at byte AT of P: the root note, 60 (C4) when ROOT is nil,
+; as the chunk has no way to name none; every note and velocity; no
+; detune or gain; and, when there is a LOOP, markers 1 to 2 as its forward
+; sustain loop.  There is no release loop.
+(def %put-inst!
+  (fn (_ p at loop root)
+    (%put-id! p at "INST")
+    (%put! p (int+ at 4) 20 4)
+    (ptr-set! p (int+ at 8) (if (null? root) 60 root) 1)
+    (ptr-set! p (int+ at 9) 0 1)
+    (ptr-set! p (int+ at 10) 0 1)
+    (ptr-set! p (int+ at 11) 127 1)
+    (ptr-set! p (int+ at 12) 1 1)
+    (ptr-set! p (int+ at 13) 127 1)
+    (%put! p (int+ at 14) 0 2)
+    (%put! p (int+ at 16) (if (null? loop) 0 1) 2)
+    (%put! p (int+ at 18) (if (null? loop) 0 1) 2)
+    (%put! p (int+ at 20) (if (null? loop) 0 2) 2)
+    (%put! p (int+ at 22) 0 6)))
+
+; The file for FRAMES frames at RATE of the 16-bit PCM in buffer PCM, with
+; LOOP and ROOT, its samples singles when SINGLE?: (BUF 0 LEN).
+(def %encode
+  (fn (_ rate frames pcm loop root single?)
+    (def width (if single? 4 2))
+    (def c (if single? 24 12))
+    (def mark (int+ c (if single? 32 26)))
+    (def inst (int+ mark (if (null? loop) 0 26)))
+    (def ssnd (int+ inst (if (if (null? loop) (null? root) #f) 0 28)))
+    (def size (int* frames width))
+    (def len (int+ (int+ ssnd 16) size))
+    (def buf (str-make (int+ len 1)))
+    (def p (str->ptr buf))
+    (%put-id! p 0 "FORM")
+    (%put! p 4 (int- len 8) 4)
+    (%put-id! p 8 (if single? "AIFC" "AIFF"))
+    (when single?
+      (%put-id! p 12 "FVER")
+      (%put! p 16 4 4)
+      (%put! p 20 41600 2)
+      (%put! p 22 20800 2))
+    (%put-id! p c "COMM")
+    (%put! p (int+ c 4) (if single? 24 18) 4)
+    (%put! p (int+ c 8) 1 2)
+    (%put! p (int+ c 10) frames 4)
+    (%put! p (int+ c 14) (int* width 8) 2)
+    (%put-rate! p (int+ c 16) rate)
+    (when single?
+      (%put-id! p (int+ c 26) "fl32")
+      (%put! p (int+ c 30) 0 2))
+    (unless (null? loop) (%put-mark! p mark loop))
+    (unless (int= inst ssnd) (%put-inst! p inst loop root))
+    (%put-id! p ssnd "SSND")
+    (%put! p (int+ ssnd 4) (int+ size 8) 4)
+    (%put! p (int+ ssnd 8) 0 8)
+    (%encode-ready! single? frames)
+    (if single?
+      (%k-single (int+ (ptr->int p) (int+ ssnd 16)) (%addr pcm) (%addr (str-make 16)) 0 frames)
+      (%k-swap (int+ (ptr->int p) (int+ ssnd 16)) (%addr pcm) 0 frames))
+    (list buf 0 len)))
+
 (def-class Aiff ()
-  (doc "AIFF and AIFF-C files read in pure x-lang: integer PCM of 1 to 32 bits, big- or little-endian (sowt), and floating point at 32 or 64 bits, any channels, with the sustain loop and root note, as one channel of signed 16-bit samples for x/audio/mixer, as (Wav decode) answers."
+  (doc "AIFF and AIFF-C files read in pure x-lang: integer PCM of 1 to 32 bits, big- or little-endian (sowt), and floating point at 32 or 64 bits, any channels, with the sustain loop and root note, read as one channel of signed 16-bit samples for x/audio/mixer, as (Wav decode) answers; that form written back as an AIFF file of 16-bit integers or an AIFF-C file of 32-bit floating point."
     (example "(do (import x/codec/bytes) (def r (Bytes of-hex \"464f524d0000003241494646434f4d4d000000120001000000020010400eac4400000000000053534e440000000c000000000000000040007fff\")) (Aiff format (first r) 0 (List ref 2 r)))" "(44100 1 16 2)")
     (see decode))
   (static
@@ -381,8 +574,27 @@
       (def p (%at (str->ptr s) (first sp)))
       (def f (%format p (first (rest sp))))
       (def inst (%instrument p (List ref 6 f) (List ref 3 f)))
-      (list (first f) (List ref 3 f) (%mono p f) (first inst) (List ref 1 inst)))))
+      (list (first f) (List ref 3 f) (%mono p f) (first inst) (List ref 1 inst)))
+    (method encode (self (param rate INTEGER "Frames a second")
+                         (param frames INTEGER "How many frames")
+                         (param pcm STRING "A buffer of FRAMES x 2 bytes: one channel of signed 16-bit little-endian samples")
+                         (param loop LIST "(START END), END past the loop's last frame, or nil")
+                         (param root ANY "The MIDI note the sound is at, 0 to 127, or nil")
+                         . (param opts SYMBOL "float: write an AIFF-C file of 32-bit floating-point samples (fl32); default an AIFF file of 16-bit integers"))
+      (doc "A file holding the sound decode answers, as (Wav encode) writes one: one channel, an AIFF file of 16-bit big-endian integers, or with float an AIFF-C file of 32-bit floating point (fl32), each sample over 32768. A loop goes in the INST chunk as its sustain loop, with the root note, 60 when only a loop is given. Decoding the file answers the same rate, frames, samples, loop and root. Raises a label 'value for a rate below 1 or of 2^30 or more, a loop outside the frames, a root outside 0 to 127, or an option other than float."
+        (returns LIST "The file's bytes, a region (BUF 0 LEN)")
+        (example "(do (import x/codec/bytes) (Bytes hex (Aiff encode 44100 2 (first (Bytes of-hex \"0040ff7f\")) () ())))" "\"464f524d0000003241494646434f4d4d000000120001000000020010400eac4400000000000053534e440000000c000000000000000040007fff\""))
+      (when (int< rate 1) (%fail "a rate below 1"))
+      (unless (int< rate 1073741824) (%fail "a rate of 2^30 frames a second or more"))
+      (when (int< frames 0) (%fail "frames below 0"))
+      (unless (null? loop)
+        (unless (if (int< -1 (first loop)) (if (int< (first loop) (first (rest loop))) (not (int< frames (first (rest loop)))) #f) #f)
+          (%fail "a loop outside the frames")))
+      (unless (null? root)
+        (unless (if (int< -1 root) (int< root 128) #f) (%fail "a root note outside 0 to 127")))
+      (def single? (match ((null? opts) #f) ((eq? (first opts) (lit float)) #t) (#t (%fail "an option other than float"))))
+      (%encode rate frames pcm loop root single?))))
 
 (doc (provide audio/aiff Aiff)
   (example "(do (import x/codec/bytes) (let ((r (Bytes of-hex \"464f524d0000003241494646434f4d4d000000120001000000020010400eac4400000000000053534e440000000c000000000000000040007fff\"))) (Aiff format (first r) 0 (List ref 2 r))))" "(44100 1 16 2)")
-  "AIFF and AIFF-C files read in pure x-lang: (Aiff decode s) answers the sound as one channel of signed 16-bit samples, with the sustain loop and root note, as (Wav decode) does, and (Aiff format s) its rate, channels, bits and frames.")
+  "AIFF and AIFF-C files read and written in pure x-lang: (Aiff decode s) answers the sound as one channel of signed 16-bit samples, with the sustain loop and root note, as (Wav decode) does, (Aiff format s) its rate, channels, bits and frames, and (Aiff encode) writes a sound in that form as a file.")
