@@ -18,7 +18,7 @@ first bytes, and each decoder can be imported on its own.
 
 | Module | Class | |
 |---|---|---|
-| `audio/aiff` | `Aiff` | AIFF and AIFF-C files: integer PCM of 1 to 32 bits, big- or little-endian (`sowt`), and `fl32`/`fl64` floating point, with the sustain loop and base note |
+| `audio/aiff` | `Aiff` | AIFF and AIFF-C files: integer PCM of 1 to 32 bits, big- or little-endian (`sowt`), and `fl32`/`fl64` floating point, with the sustain loop and base note; `encode` writes a sound as AIFF (16-bit) or AIFF-C (`fl32`) |
 | `audio/flac` | `Flac` | FLAC streams (RFC 9639): any channels, 4 to 32 bits a sample, every subframe and residual coding; `samples` and `md5` check a stream against STREAMINFO's MD5 |
 | `audio/mp3` | `Mp3` | MPEG-1 Layer III files: 32, 44.1 and 48 kHz, one or two channels, every bit rate, long, short and mixed blocks, middle/side and intensity stereo, trimmed to the encoder delay and padding a LAME tag names; MPEG-2, 2.5 and free format are refused |
 | `audio/sound` | `Sound` | Any of these, and WAV through x-lang's `x/codec/wav`: the decoder is the one the first bytes name (an ID3v2 tag skipped first); `kind` answers which |
