@@ -1,4 +1,4 @@
-; flac.x -- Flac: FLAC files read in pure x-lang.
+; flac.x -- Flac: FLAC files read and written in pure x-lang.
 ;
 ; A FLAC stream (RFC 9639) is "fLaC", metadata blocks, then frames.  Each
 ; metadata block has a byte, its top bit set on the last block and its low
@@ -23,8 +23,9 @@
 ; Out of (Flac decode) comes what (Wav decode) answers: the sound as one
 ; channel of signed 16-bit little-endian samples, each frame the mean of
 ; its channels, rounded down, each sample its top 16 bits (or raised to 16
-; bits); FLAC itself names no loop or root, so both are nil.  Anything else
-; raises a label 'value naming what was wrong.
+; bits); FLAC itself names no loop or root, but a WAV sampler chunk kept
+; in "riff" APPLICATION blocks gives them, each nil when there is none.
+; Anything else raises a label 'value naming what was wrong.
 ;
 ; The samples are machine words while a frame is decoded, so a sample of
 ; more than 30 bits, or a predictor's sum, may not fit on a 4-byte word.
@@ -33,7 +34,7 @@
 (import x/tool/compiled)
 (import x/tool/word-form word-form-pure)
 
-(import x/core/doors int& int* int+ int- int->ptr int/ int< int<< int= int>> mem-copy mem-set ptr->int ptr-ref ptr-ref-word ptr-set! ptr-set-word! str->ptr str-byte-len str-byte-sub str-make)
+(import x/core/doors char->int int& int* int+ int- int->ptr int/ int< int<< int= int>> int^ int| mem-copy mem-set ptr->int ptr-ref ptr-ref-word ptr-set! ptr-set-word! str->ptr str-byte-len str-byte-ref str-byte-sub str-make)
 
 (def %fail (fn (_ what) (Err raise (lit value) (Str8 append "Flac: " what) ())))
 
@@ -418,8 +419,447 @@
      (if native? (str-make (int+ (int* (int* cap channels) width) 1)) ())
      cap)))
 
+; --- A sampler chunk kept as foreign metadata ----------------------------------
+;
+; FLAC names no loop or root, but an APPLICATION block (type 2) with id
+; "riff" holds a chunk of the WAV file a stream was made from, as flac's
+; --keep-foreign-metadata keeps them: the RIFF header, the fmt chunk, the
+; data chunk's header, then the chunks after it, one to a block.  A "smpl"
+; chunk among them is a sampler's: the MIDI note the sound is at, 12 bytes
+; in, and when it names loops, 28 bytes in, the first one's first and
+; inclusive last frame, 44 and 48 bytes in, all little-endian.
+
+(def %le32
+  (fn (_ p i) (int+ (int+ (%u8 p i) (int<< (%u8 p (int+ i 1)) 8)) (int+ (int<< (%u8 p (int+ i 2)) 16) (int<< (%u8 p (int+ i 3)) 24)))))
+
+; The four bytes at I spell ID.
+(def %id?
+  (fn (_ p i id)
+    ((fn (self k)
+       (match ((int= k 4) #t)
+              ((int= (%u8 p (int+ i k)) (char->int (str-byte-ref id k))) (self (int+ k 1)))
+              (#t #f)))
+     0)))
+
+; The loop and root of the first "riff" block holding a "smpl" chunk among
+; the metadata of the stream at P, which ends at STOP, within FRAMES:
+; ((START END) ROOT), END past the loop's last frame, each nil when there
+; is none.
+(def %sampler
+  (fn (_ p stop frames)
+    ((fn (self i)
+       (if (int< (int- stop 4) i)
+         (list () ())
+         ((fn (_ size)
+            (if (if (int= (int& (%u8 p i) 127) 2) (if (int< 11 size) (if (%id? p (int+ i 4) "riff") (%id? p (int+ i 8) "smpl") #f) #f) #f)
+              ((fn (_ s c)
+                 (if (if (int< c 36) #t (int< (int- size 4) (int+ c 8)))
+                   (list () ())
+                   (list (if (if (int< 0 (%le32 p (int+ s 28))) (not (int< c 60)) #f)
+                           ((fn (_ start end) (if (if (int< start end) (not (int< frames end)) #f) (list start end) ()))
+                            (%le32 p (int+ s 44)) (int+ (%le32 p (int+ s 48)) 1))
+                           ())
+                         ((fn (_ note) (if (int< note 128) note ())) (%le32 p (int+ s 12))))))
+               (int+ i 16) (%le32 p (int+ i 12)))
+              (self (int+ (int+ i 4) size))))
+          (%u24 p (int+ i 1)))))
+     4)))
+
+; --- Writing ------------------------------------------------------------------
+;
+; One channel of 16-bit samples in blocks of 4096, the last one shorter.
+; Each block is a frame: its header names the block size (code 12, or 7
+; with the size in 16 bits after the frame number), the rate as
+; STREAMINFO's (code 0), one channel and 16 bits; the frame's number in
+; UTF-8's coding; a CRC-8 of the header; one subframe; and a CRC-16 of the
+; whole frame.  The subframe is the smallest of a constant, the samples
+; verbatim, or a fixed predictor of order 0 to 4 with its residual Rice
+; coded (method 1: five-bit parameters) in 2^M partitions.  The order is
+; the one with the least sum of folded residuals; each partition's
+; parameter K the least whose Rice codes are no longer than the sum over
+; 2^(K+1) suggests; the partition order the one with the fewest bits by
+; that measure.  Sums are held at 2^29, a size no block of 16-bit samples
+; reaches unless it is noise, so that they fit a 4-byte word: a block
+; whose sums are held is written verbatim.
+;
+; STREAMINFO's MD5 is of the samples as they are given: one channel of
+; 16-bit little-endian samples is the form it is of.  A loop or root note
+; goes in four "riff" blocks: a WAV file's header, fmt chunk and data
+; chunk header, then its smpl chunk, as (Wav encode) writes it.
+
+(def %held 536870912)
+
+; Samples I to N of the 16-bit little-endian samples at byte address P,
+; into words I to N of S.
+(def %load-form
+  (lit (fn (self s p i n)
+    (if (< i n)
+      (do (%mem-set-at! s i (- (+ (%mem-byte-ref-at p (+ i i)) (<< (%mem-byte-ref-at p (+ (+ i i) 1)) 8))
+                               (<< (& (%mem-byte-ref-at p (+ (+ i i) 1)) 128) 9)))
+          (self s p (+ i 1) n))
+      0))))
+
+; The fixed predictor of order O's residuals of samples I to N of S, folded
+; (2E, or -2E - 1 below 0), into words I to N of R; answers their sum, held
+; at 2^29, from ACC.  E is the residual being folded, when PH is 1.
+(def %resid-form
+  (lit (fn (self s r i n o acc ph e)
+    (if (< i n)
+      (if (= ph 0)
+        (self s r i n o acc 1
+              (match
+                ((= o 0) (%mem-ref-at s i))
+                ((= o 1) (- (%mem-ref-at s i) (%mem-ref-at s (- i 1))))
+                ((= o 2) (+ (- (%mem-ref-at s i) (* 2 (%mem-ref-at s (- i 1)))) (%mem-ref-at s (- i 2))))
+                ((= o 3) (- (+ (- (%mem-ref-at s i) (* 3 (%mem-ref-at s (- i 1)))) (* 3 (%mem-ref-at s (- i 2)))) (%mem-ref-at s (- i 3))))
+                (#t (+ (- (+ (- (%mem-ref-at s i) (* 4 (%mem-ref-at s (- i 1)))) (* 6 (%mem-ref-at s (- i 2)))) (* 4 (%mem-ref-at s (- i 3)))) (%mem-ref-at s (- i 4))))))
+        (self s r (+ i 1) n o
+              (if (< acc 536870912)
+                (+ acc (%mem-set-at! r i (if (< e 0) (- (- 0 (+ e e)) 1) (+ e e))))
+                (do (%mem-set-at! r i (if (< e 0) (- (- 0 (+ e e)) 1) (+ e e))) acc))
+              0 0))
+      acc))))
+
+; The sum of words I to N of R, each shifted down K places, held at 2^29,
+; from ACC.
+(def %rsum-form
+  (lit (fn (self r i n k acc)
+    (if (< i n)
+      (self r (+ i 1) n k (if (< acc 536870912) (+ acc (>> (%mem-ref-at r i) k)) acc))
+      acc))))
+
+; Words I to N of R Rice coded with parameter K into the zeroed bytes at
+; address O from bit BIT, most significant first: each value's quotient,
+; V >> K, as that many zeros, then a one and the K low bits.  J counts the
+; bits of V left to put.  Answers the bit after them.
+(def %rice-put-form
+  (lit (fn (self o bit r i n k j v)
+    (if (< 0 j)
+      (do (if (= (& (>> v (- j 1)) 1) 1)
+            (%mem-byte-set-at! o (>> bit 3) (+ (%mem-byte-ref-at o (>> bit 3)) (>> 128 (& bit 7))))
+            0)
+          (self o (+ bit 1) r i n k (- j 1) v))
+      (if (< i n)
+        (self o (+ bit (>> (%mem-ref-at r i) k)) r (+ i 1) n k (+ k 1)
+              (+ (<< 1 k) (& (%mem-ref-at r i) (- (<< 1 k) 1))))
+        bit)))))
+
+; Words I to N of S as 16-bit big-endian samples, sample I at byte 2I of
+; address O.
+(def %be16-form
+  (lit (fn (self o s i n)
+    (if (< i n)
+      (do (%mem-byte-set-at! o (+ i i) (>> (%mem-ref-at s i) 8))
+          (%mem-byte-set-at! o (+ (+ i i) 1) (%mem-ref-at s i))
+          (self o s (+ i 1) n))
+      0))))
+
+; The CRC-16 (polynomial 0x8005, most significant bit first) of bytes I to
+; N at address P, from C; J counts the bits of a byte left to fold.
+(def %crc16-form
+  (lit (fn (self p i n c j)
+    (if (< 0 j)
+      (self p i n
+            (if (= (& c 32768) 0)
+              (& (<< c 1) 65535)
+              (& (- (+ (<< c 1) 32773) (* 2 (& (<< c 1) 32773))) 65535))
+            (- j 1))
+      (if (< i n)
+        (self p (+ i 1) n (- (+ c (<< (%mem-byte-ref-at p i) 8)) (* 2 (& c (<< (%mem-byte-ref-at p i) 8)))) 8)
+        c)))))
+
+(def %wforms (list %load-form %resid-form %rsum-form %rice-put-form %be16-form %crc16-form))
+(def %wpure ())
+(def %w ())
+
+; Every writing kernel of K run on bytes from SEED, and what each wrote.
+(def %wtrial
+  (fn (_ k seed)
+    (def src (str-make 257))
+    ((fn (self i x) (when (int< i 256) (do (ptr-set! (str->ptr src) i (int& (int>> x 7) 255) 1) (self (int+ i 1) (int& (int+ (int* x 1103515245) seed) 2147483647)))))
+     0 seed)
+    (def s (%words 64))
+    (def r (%words 64))
+    ((List ref 0 k) (%addr s) (%addr src) 0 64)
+    (def sums (List map (fn (_ o) ((List ref 1 k) (%addr s) (%addr r) o 64 o 0 0 0)) (list 0 1 2 3 4)))
+    (def rs (List map (fn (_ q) ((List ref 2 k) (%addr r) 4 64 q 0)) (list 0 3 9)))
+    (def o (str-make 1025))
+    (mem-set (str->ptr o) 0 1024)
+    (def end ((List ref 3 k) (%addr o) 5 (%addr r) 4 64 16 0 0))
+    ((List ref 4 k) (int+ (%addr o) 900) (%addr s) 0 60)
+    (list sums rs end ((List ref 5 k) (%addr o) 0 1020 0 0) (%bytes-of o 1020))))
+
+(def %wagrees?
+  (fn (_ engine) (equal? (%wtrial %wpure 12345) (%wtrial engine 12345))))
+
+(def %wentry ())
+
+; The writing kernels: pure on the first stream written, compiled the first
+; time a long one is, where the toolchain has a backend and they agree.
+(def %writing!
+  (fn (_ frames)
+    (when (null? %wpure)
+      (set! %wpure (List map word-form-pure %wforms))
+      (set! %w %wpure))
+    (when (int< 4095 frames)
+      (guard (_ ())
+        (when (null? %wentry)
+          (set! %wentry
+            (Compiled make-on-demand (lit flac-encode) %wpure
+              (fn (_)
+                (import x/tool/word-form-jit)
+                ((prim-ref (lit word-form) (lit jit-make)) %wforms %wagrees?))
+              (fn (_ ks) (set! %w ks)))))
+        ((fn (_ entry) (when (eq? (entry state) (lit interpreted)) (entry compile!))) %wentry)))))
+
+(def %sat+ (fn (_ a b) (if (int< a %held) (int+ a b) a)))
+
+; N as W bytes at byte AT of P: big-endian, or little-endian for %put-le!.
+(def %put-be!
+  (fn (_ p at n w)
+    ((fn (self i v) (when (int< 0 i) (do (ptr-set! p (int+ at (int- i 1)) (int& v 255) 1) (self (int- i 1) (int>> v 8)))))
+     w n)))
+(def %put-le!
+  (fn (_ p at n w)
+    ((fn (self i v) (when (int< i w) (do (ptr-set! p (int+ at i) (int& v 255) 1) (self (int+ i 1) (int>> v 8)))))
+     0 n)))
+(def %put-id!
+  (fn (_ p at id)
+    ((fn (self k) (when (int< k 4) (do (ptr-set! p (int+ at k) (char->int (str-byte-ref id k)) 1) (self (int+ k 1)))))
+     0)))
+
+; The W bits of V into the zeroed bytes at P from bit BIT; answers the bit
+; after them.
+(def %put-bits!
+  (fn (_ p bit v w)
+    ((fn (self j b)
+       (if (int= j 0) b
+         (do (when (int= (int& (int>> v (int- j 1)) 1) 1)
+               (ptr-set! p (int>> b 3) (int| (%u8 p (int>> b 3)) (int>> 128 (int& b 7))) 1))
+             (self (int- j 1) (int+ b 1)))))
+     w bit)))
+
+; The CRC-8 (polynomial 7, most significant bit first) of bytes FROM to TO
+; at P.
+(def %crc8
+  (fn (_ p from to)
+    ((fn (self i c)
+       (if (int= i to) c
+         (self (int+ i 1)
+               ((fn (again j d) (if (int= j 0) d (again (int- j 1) (if (int= (int& d 128) 0) (int& (int<< d 1) 255) (int& (int^ (int<< d 1) 7) 255)))))
+                8 (int^ c (%u8 p i))))))
+     from 0)))
+
+; The least Rice parameter, to 30, for C values whose sum is S: the least K
+; with S below C x 2^(K+1).
+(def %rice-k
+  (fn (_ s c)
+    ((fn (self k) (if (if (int< k 30) (not (int< (int>> s (int+ k 1)) c)) #f) (self (int+ k 1)) k)) 0)))
+
+; The bits a Rice coded partition of C values whose sum is S takes, by
+; that sum, with K: its parameter, a one for each and K bits each, and the
+; quotients' sum.
+(def %rice-cost (fn (_ s c k) (%sat+ (int+ 5 (int* c (int+ k 1))) (int>> s k))))
+
+; The partition bounds of a block of N samples, predictor order O, in 2^M
+; partitions: ((FROM . TO) ...).
+(def %parts
+  (fn (_ n o m)
+    (def each (int>> n m))
+    ((fn (self j acc) (if (int< j 0) acc (self (int- j 1) (pair (pair (if (int= j 0) o (int* j each)) (int* (int+ j 1) each)) acc))))
+     (int- (int<< 1 m) 1) ())))
+
+; How to write the block of N samples in words at address S, its residuals
+; put in words at address R: (constant), (verbatim), or (fixed O M KS
+; BITS), KS each partition's parameter and BITS the subframe's bits.
+; The fixed predictor order, 0 to 4 and below N, whose residual for the N
+; samples at S sums least.
+(def %order
+  (fn (_ s r n)
+    (def resid (List ref 1 %w))
+    (def top (if (int< n 5) (int- n 1) 4))
+    ((fn (self q best sum)
+       (if (int< top q) best
+         ((fn (_ t) (if (int< t sum) (self (int+ q 1) q t) (self (int+ q 1) best sum)))
+          (resid s r top n q 0 0 0))))
+     1 0 (resid s r top n 0 0 0 0))))
+
+; Partitions as (SUM . COUNT), each pair of neighbours made one.
+(def %merged
+  (fn (_ l)
+    (if (null? l) ()
+      (pair (pair (%sat+ (first (first l)) (first (first (rest l))))
+                  (int+ (rest (first l)) (rest (first (rest l)))))
+            (%merged (rest (rest l)))))))
+
+; The bits partitions as (SUM . COUNT) take, each with its best parameter.
+(def %cost
+  (fn (_ l) (List fold (fn (_ acc sc) (%sat+ acc (%rice-cost (first sc) (rest sc) (%rice-k (first sc) (rest sc))))) 0 l)))
+
+; (COST M PARTS): the partition order M at or below MMAX whose partitions
+; FINEST, merged to it, cost least.
+(def %pick
+  (fn (_ mmax finest)
+    ((fn (self m l best)
+       (if (int= m 0) best
+         ((fn (_ up) (self (int- m 1) up (if (int< (%cost up) (first best)) (list (%cost up) (int- m 1) up) best)))
+          (%merged l))))
+     mmax finest (list (%cost finest) mmax finest))))
+
+; The bits a fixed subframe of order O takes, its residual at R in the
+; partitions BOUNDS with parameters KS.
+(def %fixed-bits
+  (fn (_ r o bounds ks)
+    (def rsum (List ref 2 %w))
+    (List fold
+      (fn (_ acc bk)
+        ((fn (_ lo hi k) (%sat+ acc (%sat+ (int+ 5 (int* (int- hi lo) (int+ k 1))) (rsum r lo hi k 0))))
+         (first (first bk)) (rest (first bk)) (rest bk)))
+      (int+ 14 (int* 16 o))
+      (List zip bounds ks))))
+
+(def %plan
+  (fn (_ s r n)
+    (def resid (List ref 1 %w))
+    (def rsum (List ref 2 %w))
+    (if (if (int= n 1) #t (int= (resid s r 1 n 1 0 0 0) 0))
+      (list (lit constant))
+      (do
+        (def o (%order s r n))
+        (resid s r o n o 0 0 0)
+        (def mmax ((fn (self m) (if (if (int< m 8) (if (int= (int& n (int- (int<< 2 m) 1)) 0) (int< o (int>> n (int+ m 1))) #f) #f) (self (int+ m 1)) m)) 0))
+        (def finest (List map (fn (_ b) (pair (rsum r (first b) (rest b) 0 0) (int- (rest b) (first b)))) (%parts n o mmax)))
+        (def pick (%pick mmax finest))
+        (def m (List ref 1 pick))
+        (def ks (List map (fn (_ sc) (%rice-k (first sc) (rest sc))) (List ref 2 pick)))
+        (def bits (%fixed-bits r o (%parts n o m) ks))
+        (if (int< bits (int+ 8 (int* 16 n))) (list (lit fixed) o m ks bits) (list (lit verbatim)))))))
+
+; The frame numbered F, of the N samples in words at address S, at byte AT
+; of the zeroed bytes at P, with R words for its residuals: answers the
+; byte after it.
+(def %frame-out!
+  (fn (_ p at f s r n)
+    (def b (if (int< f 128) 1 ((fn (self k) (if (int< f (int<< 1 (int+ (int* 5 k) 1))) k (self (int+ k 1)))) 2)))
+    (ptr-set! p at 255 1)
+    (ptr-set! p (int+ at 1) 248 1)
+    (ptr-set! p (int+ at 2) (if (int= n 4096) 192 112) 1)
+    (ptr-set! p (int+ at 3) 8 1)
+    (if (int= b 1)
+      (ptr-set! p (int+ at 4) f 1)
+      ((fn (self i)
+         (when (int< i b)
+           (ptr-set! p (int+ at (int+ 4 i))
+                     (if (int= i 0)
+                       (int| (int& (int<< 254 (int- 7 b)) 255) (int>> f (int* 6 (int- b 1))))
+                       (int| 128 (int& (int>> f (int* 6 (int- (int- b 1) i))) 63)))
+                     1)
+           (self (int+ i 1))))
+       0))
+    (def h (int+ (int+ at 4) b))
+    (def h2 (if (int= n 4096) h (do (%put-be! p h (int- n 1) 2) (int+ h 2))))
+    (ptr-set! p h2 (%crc8 p at h2) 1)
+    (def sub (int+ h2 1))
+    (def plan (%plan s r n))
+    (def end
+      (match
+        ((eq? (first plan) (lit constant))
+          (do (ptr-set! p sub 0 1) (%put-be! p (int+ sub 1) (ptr-ref-word (int->ptr s) 0) 2) (int+ sub 3)))
+        ((eq? (first plan) (lit verbatim))
+          (do (ptr-set! p sub 2 1) ((List ref 4 %w) (int+ (ptr->int p) (int+ sub 1)) s 0 n) (int+ (int+ sub 1) (int* 2 n))))
+        (#t
+          ((fn (_ o m)
+             (ptr-set! p sub (int<< (int+ 8 o) 1) 1)
+             ((List ref 4 %w) (int+ (ptr->int p) (int+ sub 1)) s 0 o)
+             (def bit (%put-bits! p (%put-bits! p (int<< (int+ (int+ sub 1) (int* 2 o)) 3) 1 2) m 4))
+             (int>> (int+ (List fold (fn (_ cur bk) ((List ref 3 %w) (ptr->int p) (%put-bits! p cur (rest bk) 5) r (first (first bk)) (rest (first bk)) (rest bk) 0 0))
+                                     bit (List zip (%parts n o m) (List ref 3 plan)))
+                          7)
+                    3))
+           (List ref 1 plan) (List ref 2 plan)))))
+    (%put-be! p end ((List ref 5 %w) (ptr->int p) at end 0 0) 2)
+    (int+ end 2)))
+
+; A "riff" APPLICATION block at byte AT of P holding the LEN bytes a call
+; of PUT! writes from the offset it is given; LAST? sets its last-block flag.
+; Answers the byte after it.
+(def %riff!
+  (fn (_ p at len last? put!)
+    (ptr-set! p at (if last? 130 2) 1)
+    (%put-be! p (int+ at 1) (int+ len 4) 3)
+    (%put-id! p (int+ at 4) "riff")
+    (put! (int+ at 8))
+    (int+ (int+ at 8) len)))
+
+; The WAV chunks a loop and root are kept in, from byte AT of P, for
+; FRAMES frames at RATE: answers the byte after them.
+(def %put-riff!
+  (fn (_ p at rate frames loop root)
+    (def smpl (if (null? loop) 36 60))
+    (def a (%riff! p at 12 #f
+             (fn (_ i) (%put-id! p i "RIFF") (%put-le! p (int+ i 4) (int+ (int+ 36 (int* 2 frames)) (int+ 8 smpl)) 4) (%put-id! p (int+ i 8) "WAVE"))))
+    (def b (%riff! p a 24 #f
+             (fn (_ i)
+               (%put-id! p i "fmt ") (%put-le! p (int+ i 4) 16 4) (%put-le! p (int+ i 8) 1 2) (%put-le! p (int+ i 10) 1 2)
+               (%put-le! p (int+ i 12) rate 4) (%put-le! p (int+ i 16) (int* 2 rate) 4) (%put-le! p (int+ i 20) 2 2) (%put-le! p (int+ i 22) 16 2))))
+    (def c (%riff! p b 8 #f (fn (_ i) (%put-id! p i "data") (%put-le! p (int+ i 4) (int* 2 frames) 4))))
+    (%riff! p c (int+ 8 smpl) #t
+      (fn (_ i)
+        (%put-id! p i "smpl")
+        (%put-le! p (int+ i 4) smpl 4)
+        (mem-set (%at p (int+ i 8)) 0 smpl)
+        (%put-le! p (int+ i 16) (int/ 1000000000 rate) 4)
+        (%put-le! p (int+ i 20) (if (null? root) 60 root) 4)
+        (unless (null? loop)
+          (%put-le! p (int+ i 36) 1 4)
+          (%put-le! p (int+ i 52) (first loop) 4)
+          (%put-le! p (int+ i 56) (int- (first (rest loop)) 1) 4))))))
+
+; The stream for FRAMES frames at RATE of the 16-bit PCM in buffer PCM,
+; with LOOP and ROOT: (BUF 0 LEN).
+(def %encode
+  (fn (_ rate frames pcm loop root)
+    (import x/codec/md5)
+    (def kept? (not (if (null? loop) (null? root) #f)))
+    (def head (int+ 42 (if kept? (int+ 84 (if (null? loop) 36 60)) 0)))
+    (def blocks (int>> (int+ frames 4095) 12))
+    (def bound (int+ (int+ head (int* 2 frames)) (int* 24 blocks)))
+    (def buf (str-make (int+ bound 1)))
+    (def p (str->ptr buf))
+    (mem-set p 0 bound)
+    (%put-id! p 0 "fLaC")
+    (ptr-set! p 4 (if kept? 0 128) 1)
+    (%put-be! p 5 34 3)
+    (%put-be! p 8 4096 2)
+    (%put-be! p 10 4096 2)
+    (%put-be! p 18 (int>> rate 4) 2)
+    (ptr-set! p 20 (int+ (int<< (int& rate 15) 4) 0) 1)
+    (ptr-set! p 21 (int| 240 (if (int= %word-size 8) (int& (int>> frames 32) 15) 0)) 1)
+    (%put-be! p 22 frames 4)
+    (mem-copy (%at p 26) (str->ptr (Md5 bytes-into pcm (int* 2 frames) (str-make 17))) 16)
+    (when kept? (%put-riff! p 42 rate frames loop root))
+    (%writing! frames)
+    (Heap collect)
+    (def s (%words 4096))
+    (def r (%words 4096))
+    (def sizes
+      ((fn (self f at least most)
+         (if (int< (int* f 4096) frames)
+           ((fn (_ n)
+              (when (int= (int& f 15) 15) (Heap collect))
+              ((List ref 0 %w) (%addr s) (int+ (%addr pcm) (int* f 8192)) 0 n)
+              ((fn (_ next) (self (int+ f 1) next (if (int< (int- next at) least) (int- next at) least) (if (int< most (int- next at)) (int- next at) most)))
+               (%frame-out! p at f (%addr s) (%addr r) n)))
+            (if (int< (int- frames (int* f 4096)) 4096) (int- frames (int* f 4096)) 4096))
+           (list at least most)))
+       0 head 16777215 0))
+    (when (int< 0 blocks)
+      (%put-be! p 12 (List ref 1 sizes) 3)
+      (%put-be! p 15 (List ref 2 sizes) 3))
+    (list buf 0 (first sizes))))
+
 (def-class Flac ()
-  (doc "FLAC streams read in pure x-lang (RFC 9639): any channels, 4 to 32 bits a sample, every subframe and residual coding, as one channel of signed 16-bit samples for x/audio/mixer, as (Wav decode) answers."
+  (doc "FLAC streams read and written in pure x-lang (RFC 9639): any channels, 4 to 32 bits a sample, every subframe and residual coding, read as one channel of signed 16-bit samples for x/audio/mixer, as (Wav decode) answers; that form written back as a stream of one channel of 16-bit samples."
     (example "(do (import x/codec/bytes) (def r (Bytes of-hex \"664c614380000022001000100000000000000ac440f00000001000000000000000000000000000000000fff86908000f000012340000\")) (Flac format (first r) 0 (List ref 2 r)))" "(44100 1 16 16)")
     (see decode))
   (static
@@ -433,12 +873,33 @@
       (list (List ref 0 info) (List ref 1 info) (List ref 2 info) (List ref 3 info)))
     (method decode (self (param s STRING "Bytes holding a FLAC stream")
                          . (param span INTEGER "START, then LENGTH, as for format"))
-      (doc "The sound as one channel: each frame the mean of its channels, rounded down, each sample its top 16 bits, or raised to 16 bits when it has fewer, signed, little-endian, the form (Mixer sample!) takes. FLAC names no loop or root note, so both are nil. Raises a label 'value naming what is wrong with a stream that is not FLAC, ends early, or uses a reserved code."
-        (returns LIST "(RATE FRAMES PCM LOOP ROOT): PCM a buffer of FRAMES x 2 bytes; LOOP and ROOT nil")
+      (doc "The sound as one channel: each frame the mean of its channels, rounded down, each sample its top 16 bits, or raised to 16 bits when it has fewer, signed, little-endian, the form (Mixer sample!) takes. FLAC itself names no loop or root note; a WAV sampler chunk kept in a \"riff\" APPLICATION block, as encode and flac's --keep-foreign-metadata write one, gives its first loop, END past its last frame, and its MIDI note, each nil when there is none. Raises a label 'value naming what is wrong with a stream that is not FLAC, ends early, or uses a reserved code."
+        (returns LIST "(RATE FRAMES PCM LOOP ROOT): PCM a buffer of FRAMES x 2 bytes; LOOP (START END) or nil; ROOT a MIDI note or nil")
         (example "(do (import x/codec/bytes) (def r (Bytes of-hex \"664c614380000022001000100000000000000ac440f00000001000000000000000000000000000000000fff86908000f000012340000\")) (def d (Flac decode (first r) 0 (List ref 2 r))) (list (first d) (List ref 1 d) (Bytes hex (list (List ref 2 d) 0 4))))" "(44100 16 \"34123412\")"))
       (def sp (%span s span))
-      (def r (%run (%at (str->ptr s) (first sp)) (first (rest sp)) #f))
-      (list (List ref 0 (first r)) (List ref 1 r) (List ref 2 r) () ()))
+      (def p (%at (str->ptr s) (first sp)))
+      (def r (%run p (first (rest sp)) #f))
+      (def kept (%sampler p (List ref 7 (first r)) (List ref 1 r)))
+      (list (List ref 0 (first r)) (List ref 1 r) (List ref 2 r) (first kept) (List ref 1 kept)))
+    (method encode (self (param rate INTEGER "Frames a second")
+                         (param frames INTEGER "How many frames")
+                         (param pcm STRING "A buffer of FRAMES x 2 bytes: one channel of signed 16-bit little-endian samples")
+                         (param loop LIST "(START END), END past the loop's last frame, or nil")
+                         (param root ANY "The MIDI note the sound is at, 0 to 127, or nil")
+                         . (param opts SYMBOL "None: FLAC holds integers, so float is refused"))
+      (doc "A FLAC stream holding the sound decode answers, as (Wav encode) writes a file: one channel of 16-bit samples in blocks of 4096, each block a constant, verbatim, or the fixed predictor of order 0 to 4 that fits it best with its residual Rice coded, and STREAMINFO's MD5 of the samples. A loop or root note goes in a WAV sampler chunk kept in \"riff\" APPLICATION blocks, as flac's --keep-foreign-metadata keeps one, the root 60 when only a loop is given. Decoding the stream answers the same rate, frames, samples, loop and root. Raises a label 'value for a rate below 1 or of 2^20 or more, a loop outside the frames, a root outside 0 to 127, or any option: FLAC holds no floating point."
+        (returns LIST "The stream's bytes, a region (BUF 0 LEN)")
+        (example "(do (import x/codec/bytes) (def r (Flac encode 8000 3 (first (Bytes of-hex \"010001000100\")) () ())) (def d (Flac decode (first r) 0 (List ref 2 r))) (list (List ref 2 r) (Flac md5 (first r) 0 (List ref 2 r)) (Bytes hex (list (List ref 2 d) 0 6))))" "(55 \"740ebc95abda44781b3854467564a6f3\" \"010001000100\")"))
+      (when (int< rate 1) (%fail "a rate below 1"))
+      (unless (int< rate 1048576) (%fail "a rate of 2^20 frames a second or more"))
+      (when (int< frames 0) (%fail "frames below 0"))
+      (unless (null? loop)
+        (unless (if (int< -1 (first loop)) (if (int< (first loop) (first (rest loop))) (not (int< frames (first (rest loop)))) #f) #f)
+          (%fail "a loop outside the frames")))
+      (unless (null? root)
+        (unless (if (int< -1 root) (int< root 128) #f) (%fail "a root note outside 0 to 127")))
+      (unless (null? opts) (%fail "an option: FLAC holds no floating point"))
+      (%encode rate frames pcm loop root))
     (method samples (self (param s STRING "Bytes holding a FLAC stream")
                           . (param span INTEGER "START, then LENGTH, as for format"))
       (doc "Every channel's samples as they were coded, interleaved, each signed and little-endian in as many bytes as its bits need: the bytes STREAMINFO's MD5 is of, so (Md5 hex-n PCM (* FRAMES CHANNELS BYTES)) is (Flac md5 s) when the stream decodes as it was made."
@@ -464,4 +925,4 @@
 
 (doc (provide audio/flac Flac)
   (example "(do (import x/codec/bytes) (let ((r (Bytes of-hex \"664c614380000022001000100000000000000ac440f00000001000000000000000000000000000000000fff86908000f000012340000\"))) (Flac format (first r) 0 (List ref 2 r))))" "(44100 1 16 16)")
-  "FLAC streams read in pure x-lang: (Flac decode s) answers the sound as one channel of signed 16-bit samples, as (Wav decode) does, (Flac format s) its rate, channels, bits and frames, (Flac samples s) every channel as it was coded, and (Flac md5 s) STREAMINFO's MD5 of those.")
+  "FLAC streams read and written in pure x-lang: (Flac decode s) answers the sound as one channel of signed 16-bit samples, as (Wav decode) does, (Flac format s) its rate, channels, bits and frames, (Flac samples s) every channel as it was coded, (Flac md5 s) STREAMINFO's MD5 of those, and (Flac encode) writes a sound in that form as a stream.")
