@@ -22,7 +22,7 @@ first bytes, and each decoder can be imported on its own.
 | `audio/flac` | `Flac` | FLAC streams (RFC 9639): any channels, 4 to 32 bits a sample, every subframe and residual coding; `samples` and `md5` check a stream against STREAMINFO's MD5; `encode` writes a sound as one channel of 16-bit samples, fixed predictors and Rice coding, a loop and root kept as a WAV `smpl` chunk |
 | `audio/mp3` | `Mp3` | MPEG-1 Layer III files: 32, 44.1 and 48 kHz, one or two channels, every bit rate, long, short and mixed blocks, middle/side and intensity stereo, trimmed to the encoder delay and padding a LAME tag names; MPEG-2, 2.5 and free format are refused |
 | `audio/sound` | `Sound` | Any of these, and WAV through x-lang's `x/codec/wav`: the decoder is the one the first bytes name (an ID3v2 tag skipped first); `kind` answers which |
-| `audio/vorbis` | `Vorbis` | Ogg Vorbis streams (Vorbis I): any channels and block sizes, floor 1, every residue type and channel coupling, trimmed to the frames the granule positions name |
+| `audio/vorbis` | `Vorbis` | Ogg Vorbis streams (Vorbis I): any channels and block sizes, floor 1, every residue type and channel coupling, trimmed to the frames the granule positions name, the loop and root from the comments LOOPSTART, LOOPLENGTH and ROOT; `encode` writes a sound as one channel, long and short blocks, steps a psychoacoustic model sets, `'quality` 0 to 10, a loop and root kept as those comments |
 
 Every decoder answers what x-lang's `(Wav decode)` answers,
 `(RATE FRAMES PCM LOOP ROOT)`: the sound as one channel of signed 16-bit
