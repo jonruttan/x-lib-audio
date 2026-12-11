@@ -1,4 +1,4 @@
-; mp3.x -- Mp3: MPEG-1 Layer III files read in pure x-lang.
+; mp3.x -- Mp3: MPEG-1 Layer III files read and written in pure x-lang.
 ;
 ; An MP3 file is frames (ISO/IEC 11172-3), each a 32-bit header (a sync of
 ; eleven ones, the version and layer, a CRC flag, the bit rate, the rate,
@@ -22,6 +22,8 @@
 ; A first frame that holds a Xing or Info header instead of audio is not
 ; decoded; its LAME tag, when one follows, names the encoder delay and
 ; padding, and the sound is cut to them past the decoder's own 529 frames.
+; An ID3v2 tag's TXXX frames LOOPSTART, LOOPLENGTH and ROOT name a loop and
+; a root note.  Writing is in its own section below.
 ; MPEG-2 and 2.5 (the half and quarter rates), Layers I and II, and free
 ; format are refused.  CRCs are not checked.
 ;
@@ -1002,6 +1004,56 @@
 (def %u32be (fn (_ p i) (int+ (int<< (%u8 p i) 24) (int+ (int<< (%u8 p (int+ i 1)) 16) (int+ (int<< (%u8 p (int+ i 2)) 8) (%u8 p (int+ i 3)))))))
 (def %tag? (fn (_ p i s) ((fn (self k) (if (int< k 4) (if (int= (%u8 p (int+ i k)) (str-byte-ref s k)) (self (int+ k 1)) #f) #t)) 0)))
 
+; Seven bits of each of the four bytes at I of P (ID3v2's sizes).
+(def %syncsafe (fn (_ p i) (int+ (int<< (int& (%u8 p i) 127) 21) (int+ (int<< (int& (%u8 p (int+ i 1)) 127) 14) (int+ (int<< (int& (%u8 p (int+ i 2)) 127) 7) (int& (%u8 p (int+ i 3)) 127))))))
+
+; The bytes I to END of P are S's.
+(def %text?
+  (fn (_ p i end s)
+    (if (int= (int- end i) (str-byte-len s))
+      ((fn (self k) (if (int< k (str-byte-len s)) (if (int= (%u8 p (int+ i k)) (str-byte-ref s k)) (self (int+ k 1)) #f) #t)) 0)
+      #f)))
+
+; The decimal digits I to END of P as an integer, nil for none or another
+; byte.
+(def %digits
+  (fn (_ p i end)
+    (if (int< i end)
+      ((fn (self k v) (if (int< k end) ((fn (_ c) (if (if (int< 47 c) (int< c 58) #f) (self (int+ k 1) (int+ (int* v 10) (int- c 48))) ())) (%u8 p k)) v)) i 0)
+      ())))
+
+; The TXXX frames LOOPSTART, LOOPLENGTH and ROOT (ISO-8859-1 or UTF-8)
+; of an ID3v2.3 or 2.4 tag at the start of the LEN bytes at P: (START
+; LENGTH ROOT), each nil when the tag names none.  A 2.4 frame's size is
+; seven bits a byte, a 2.3 one's eight; an extended header is skipped.
+(def %notes
+  (fn (_ p len)
+    (if (if (int< 9 len) (if (int= (%u8 p 0) 73) (if (int= (%u8 p 1) 68) (int= (%u8 p 2) 51) #f) #f) #f)
+      (do
+        (def v4 (int= (%u8 p 3) 4))
+        (def end (%min len (int+ 10 (%syncsafe p 6))))
+        (def size (fn (_ i) (if v4 (%syncsafe p i) (%u32be p i))))
+        (def first-frame (if (int= (int& (%u8 p 5) 64) 0) 10 (int+ 10 (if v4 (%syncsafe p 10) (int+ 4 (%u32be p 10))))))
+        ((fn (self i acc)
+           (if (if (int< (int+ i 10) (int+ end 1)) (not (int= (%u8 p i) 0)) #f)
+             ((fn (_ fend)
+                (if (if (%tag? p i "TXXX") (if (int< (int+ i 11) fend) (if (int= (%u8 p (int+ i 10)) 0) #t (int= (%u8 p (int+ i 10)) 3)) #f) #f)
+                  ((fn (_ nul)
+                     ((fn (_ val)
+                        (self fend
+                              (match
+                                ((%text? p (int+ i 11) nul "LOOPSTART") (list val (List ref 1 acc) (List ref 2 acc)))
+                                ((%text? p (int+ i 11) nul "LOOPLENGTH") (list (first acc) val (List ref 2 acc)))
+                                ((%text? p (int+ i 11) nul "ROOT") (list (first acc) (List ref 1 acc) val))
+                                (#t acc))))
+                      (if (int< nul fend) (%digits p (int+ nul 1) ((fn (self k) (if (if (int< k fend) (not (int= (%u8 p k) 0)) #f) (self (int+ k 1)) k)) (int+ nul 1))) ())))
+                   ((fn (self k) (if (if (int< k fend) (not (int= (%u8 p k) 0)) #f) (self (int+ k 1)) k)) (int+ i 11)))
+                  (self fend acc)))
+              (%min end (int+ (int+ i 10) (size (int+ i 4)))))
+             acc))
+         first-frame (list () () ())))
+      (list () () ()))))
+
 ; Where the frames are in the LEN bytes at P: (OFFSETS COUNT RATE-INDEX
 ; CHANNELS START TOTAL), OFFSETS a buffer of the COUNT audio frames' byte
 ; offsets, START the frames to drop from the front and TOTAL the frames to
@@ -1050,7 +1102,7 @@
       (if xing?
         ((fn (_ flags)
            ((fn (_ v)
-              (if (if (int< (int+ v 24) len) (if (%tag? p v "LAME") #t (if (%tag? p v "Lavc") #t (%tag? p v "Lavf"))) #f)
+              (if (if (int< (int+ v 24) len) (if (%tag? p v "LAME") #t (if (%tag? p v "Lavc") #t (if (%tag? p v "Lavf") #t (%tag? p v "audi")))) #f)
                 (list (int+ (int<< (%u8 p (int+ v 21)) 4) (int>> (%u8 p (int+ v 22)) 4))
                       (int+ (int<< (int& (%u8 p (int+ v 22)) 15) 8) (%u8 p (int+ v 23))))
                 ()))
@@ -1581,12 +1633,684 @@
           (fn (_ ks) (set! %k (Vector from-list ks))))))
     ((fn (_ entry) (when (eq? (entry state) (lit interpreted)) (entry compile!))) %entry)))
 
-; --- The class ---------------------------------------------------------------
+; --- Writing -----------------------------------------------------------------
+;
+; A sound is written as one channel of MPEG-1 Layer III at a constant bit
+; rate, the decoder's steps run backwards: the polyphase analysis
+; filterbank (section 2.4.3.2 of Layer I's, 32 subbands of 32 samples a
+; slot, its window C the synthesis window D over 32), each subband's
+; odd samples negated in its odd slots, an MDCT a subband of 36 samples,
+; long blocks only, and the alias butterflies turned the other way.  Each
+; granule's 576 lines are quantized with one global gain and no
+; scalefactors, |x|^(3/4) over the step rounded as the ISO reference
+; encoder rounds it (nint(v - 0.0946)); the gain is the least that fits
+; the granule's bits, found by halving.  The big values are coded in three
+; regions, each with the table that costs fewest bits, and the fours of
+; 0s and 1s after them with count1's table A or B, whichever is fewer.
+; A granule may take more bits than its share from the bit reservoir,
+; what earlier frames left unused, up to 511 bytes back.
+;
+; The first frame is an Info header (Xing's, for a constant bit rate) with
+; a LAME tag naming this encoder, its delay and its padding, so that a
+; decoder that reads them gives back exactly the frames written.  A loop
+; and a root note go before it in an ID3v2.4 tag, as TXXX frames
+; LOOPSTART, LOOPLENGTH and ROOT, which decode reads back.
+
+; N bits of V written from bit POS of the zeroed bytes at O, the most
+; significant first.
+(def %wput-form
+  (lit (fn (self o pos v n)
+    (if (< 0 n)
+      (do (if (= (& (>> v (- n 1)) 1) 1)
+            (%mem-byte-set-at! o (>> pos 3) (+ (& (%mem-byte-ref-at o (>> pos 3)) 255) (>> 128 (& pos 7))))
+            0)
+          (self o (+ pos 1) v (- n 1)))
+      pos))))
+
+; Samples I to N of the signed 16-bit little-endian bytes at S as doubles
+; at D, each over 32768.
+(def %eload-form
+  (lit (fn (self s d i n)
+    (if (< i n)
+      (do (f-set! d i (f/ (i->f (- (+ (& (%mem-byte-ref-at s (+ i i)) 255) (<< (& (%mem-byte-ref-at s (+ (+ i i) 1)) 255) 8))
+                                   (if (< 127 (& (%mem-byte-ref-at s (+ (+ i i) 1)) 255)) 65536 0)))
+                          (i->f 32768)))
+          (self s d (+ i 1) n))
+      0))))
+
+; A granule's 18 slots of the analysis filterbank into OUT, subband K's
+; samples at 18K: slot T takes the 32 samples of SIG from BASE + 32T, X[I]
+; the sample BASE + 32T + 31 - I.  PH 0 sums Y[I], the sum over J of
+; C[I + 64J] X[I + 64J]; PH 1 each subband, the sum over I of
+; M[64K + I] Y[I], negated when K and T are both odd.
+(def %analysis-form
+  (lit (fn (self sig base c m y out t i j acc k ph)
+    (if (< t 18)
+      (if (= ph 0)
+        (if (< i 64)
+          (if (< j 8)
+            (self sig base c m y out t i (+ j 1)
+                  (f+ acc (f* (f-ref c (+ i (* 64 j))) (f-ref sig (- (+ base (+ (* 32 t) 31)) (+ i (* 64 j))))))
+                  k 0)
+            (do (f-set! y i acc) (self sig base c m y out t (+ i 1) 0 (i->f 0) k 0)))
+          (self sig base c m y out t 0 0 (i->f 0) 0 1))
+        (if (< k 32)
+          (if (< i 64)
+            (self sig base c m y out t (+ i 1) j (f+ acc (f* (f-ref m (+ (* k 64) i)) (f-ref y i))) k 1)
+            (do (f-set! out (+ (* k 18) t) (if (= (& (& k t) 1) 1) (f- (i->f 0) acc) acc))
+                (self sig base c m y out t 0 j (i->f 0) (+ k 1) 1)))
+          (self sig base c m y out (+ t 1) 0 0 (i->f 0) 0 0)))
+      0))))
+
+; Each subband K's 18 lines into OUT: the MDCT of its last granule's 18
+; samples (PREV) and this one's (CUR), windowed by WIN, the cosines CS at
+; 18I + M (the IMDCT's own), times SC.
+(def %mdct-form
+  (lit (fn (self prev cur cs win out sc k m i acc)
+    (if (< k 32)
+      (if (< m 18)
+        (if (< i 36)
+          (self prev cur cs win out sc k m (+ i 1)
+                (f+ acc (f* (f* (f-ref win i) (if (< i 18) (f-ref prev (+ (* k 18) i)) (f-ref cur (+ (* k 18) (- i 18)))))
+                            (f-ref cs (+ (* i 18) m)))))
+          (do (f-set! out (+ (* k 18) m) (f* acc sc))
+              (self prev cur cs win out sc k (+ m 1) 0 (i->f 0))))
+        (self prev cur cs win out sc (+ k 1) 0 0 (i->f 0)))
+      0))))
+
+; The alias butterflies between subbands SB - 1 and SB, turned the other
+; way from the decoder's: LO and HI, lines 18SB - 1 - I and 18SB + I, to
+; LO cs + HI ca and HI cs - LO ca (A holds cs 0 to 7, ca 8 to 15).  PH 0
+; reads the pair, 1 writes it.
+(def %ealias-form
+  (lit (fn (self x a sb i lo hi ph)
+    (if (< sb 32)
+      (if (< i 8)
+        (if (= ph 0)
+          (self x a sb i (f-ref x (- (- (* 18 sb) 1) i)) (f-ref x (+ (* 18 sb) i)) 1)
+          (do (f-set! x (- (- (* 18 sb) 1) i) (f+ (f* lo (f-ref a i)) (f* hi (f-ref a (+ i 8)))))
+              (f-set! x (+ (* 18 sb) i) (f- (f* hi (f-ref a i)) (f* lo (f-ref a (+ i 8)))))
+              (self x a sb (+ i 1) lo hi 0)))
+        (self x a (+ sb 1) 0 lo hi 0))
+      0))))
+
+; |X[I]|^(3/4) into X34, as the square root of |X[I]| times its fourth
+; root.  PH 0 takes |X[I]| as A.
+(def %pow34-form
+  (lit (fn (self x x34 i a ph)
+    (if (< i 576)
+      (if (= ph 0)
+        (self x x34 i (if (f< (f-ref x i) (i->f 0)) (f- (i->f 0) (f-ref x i)) (f-ref x i)) 1)
+        (do (f-set! x34 i (f* (f-sqrt a) (f-sqrt (f-sqrt a))))
+            (self x x34 (+ i 1) a 0)))
+      0))))
+
+; Each line's quantized magnitude into IX: X34[I] times INVS[G] (the step
+; for global gain G, to the power -3/4) plus ADJ, rounded down, 8207 for
+; any past what count's tables code.  Answers the largest.  PH 0 takes
+; the value as V.
+(def %quant-form
+  (lit (fn (self x34 ix invs g adj i mx v ph)
+    (if (< i 576)
+      (if (= ph 0)
+        (self x34 ix invs g adj i mx (f+ (f* (f-ref x34 i) (f-ref invs g)) adj) 1)
+        (do (%mem-set-at! ix i (if (f< v (i->f 8207)) (f->i v) 8207))
+            (self x34 ix invs g adj (+ i 1) (if (< mx (%mem-ref-at ix i)) (%mem-ref-at ix i) mx) v 0)))
+      mx))))
+
+; Where IX's values end (to OUT 0): back from I over pairs of 0s; then,
+; answered, where the big values end: back over fours of 0s and 1s.
+(def %ends-form
+  (lit (fn (self ix i ph out)
+    (if (= ph 0)
+      (if (< 1 i)
+        (if (= (%mem-ref-at ix (- i 1)) 0)
+          (if (= (%mem-ref-at ix (- i 2)) 0)
+            (self ix (- i 2) 0 out)
+            (do (%mem-set-at! out 0 i) (self ix i 1 out)))
+          (do (%mem-set-at! out 0 i) (self ix i 1 out)))
+        (do (%mem-set-at! out 0 i) (self ix i 1 out)))
+      (if (< 3 i)
+        (if (< 1 (%mem-ref-at ix (- i 1))) i
+          (if (< 1 (%mem-ref-at ix (- i 2))) i
+            (if (< 1 (%mem-ref-at ix (- i 3))) i
+              (if (< 1 (%mem-ref-at ix (- i 4))) i
+                (self ix (- i 4) 1 out)))))
+        i)))))
+
+; The bits each table 0 to 31 codes the pairs of IX from I to HI in, added
+; into OUT: the codeword (LENS at 256T + 16X + Y, X and Y held to 15), the
+; linbits of a value of 15 or more (TI 2T + 1), and a sign for each value
+; not 0; 2^30 for a table whose largest value (TI 2T) is under the pair's.
+; X and Y are the pair at I.
+(def %rbits-form
+  (lit (fn (self ix lens ti out i hi t x y)
+    (if (< i hi)
+      (if (< t 32)
+        (do (if (< (%mem-ref-at out t) 1073741824)
+              (if (< (%mem-ref-at ti (+ t t)) (if (< x y) y x))
+                (%mem-set-at! out t 1073741824)
+                (%mem-set-at! out t
+                  (+ (%mem-ref-at out t)
+                     (+ (%mem-ref-at lens (+ (* t 256) (+ (* (if (< x 15) x 15) 16) (if (< y 15) y 15))))
+                        (+ (if (< 14 x) (%mem-ref-at ti (+ (+ t t) 1)) 0)
+                           (+ (if (< 14 y) (%mem-ref-at ti (+ (+ t t) 1)) 0)
+                              (+ (if (< 0 x) 1 0) (if (< 0 y) 1 0))))))))
+              0)
+            (self ix lens ti out i hi (+ t 1) x y))
+        (self ix lens ti out (+ i 2) hi 0 (%mem-ref-at ix (+ i 2)) (%mem-ref-at ix (+ i 3))))
+      0))))
+
+; The bits the fours of IX from I to HI take in count1's table A (to OUT
+; 0) and B (OUT 1): the codeword of the four's bits (LENS at 8192 and
+; 8448) and a sign for each 1.
+(def %c1bits-form
+  (lit (fn (self ix lens out i hi)
+    (if (< i hi)
+      (do (%mem-set-at! out 0
+            (+ (%mem-ref-at out 0)
+               (+ (%mem-ref-at lens (+ 8192 (+ (* 8 (%mem-ref-at ix i)) (+ (* 4 (%mem-ref-at ix (+ i 1))) (+ (* 2 (%mem-ref-at ix (+ i 2))) (%mem-ref-at ix (+ i 3)))))))
+                  (+ (+ (%mem-ref-at ix i) (%mem-ref-at ix (+ i 1))) (+ (%mem-ref-at ix (+ i 2)) (%mem-ref-at ix (+ i 3)))))))
+          (%mem-set-at! out 1
+            (+ (%mem-ref-at out 1)
+               (+ (%mem-ref-at lens (+ 8448 (+ (* 8 (%mem-ref-at ix i)) (+ (* 4 (%mem-ref-at ix (+ i 1))) (+ (* 2 (%mem-ref-at ix (+ i 2))) (%mem-ref-at ix (+ i 3)))))))
+                  (+ (+ (%mem-ref-at ix i) (%mem-ref-at ix (+ i 1))) (+ (%mem-ref-at ix (+ i 2)) (%mem-ref-at ix (+ i 3)))))))
+          (self ix lens out (+ i 4) hi))
+      0))))
+
+; The pairs of IX from I to HI written from bit POS of the zeroed bytes at
+; O in table T with LB linbits (section 2.4.2.7): the codeword (CODES and
+; LENS at 256T + 16X + Y), X's linbits and sign, Y's linbits and sign,
+; each sign 1 for a line of X below 0.  V and N are bits being written,
+; PH what comes after them.  Answers the bit after.
+(def %wbig-form
+  (lit (fn (self ix x codes lens o pos i hi t lb v n ph)
+    (if (< 0 n)
+      (do (if (= (& (>> v (- n 1)) 1) 1)
+            (%mem-byte-set-at! o (>> pos 3) (+ (& (%mem-byte-ref-at o (>> pos 3)) 255) (>> 128 (& pos 7))))
+            0)
+          (self ix x codes lens o (+ pos 1) i hi t lb v (- n 1) ph))
+      (match
+        ((= ph 0)
+          (if (< i hi)
+            (self ix x codes lens o pos i hi t lb
+                  (%mem-ref-at codes (+ (* t 256) (+ (* (if (< (%mem-ref-at ix i) 15) (%mem-ref-at ix i) 15) 16) (if (< (%mem-ref-at ix (+ i 1)) 15) (%mem-ref-at ix (+ i 1)) 15))))
+                  (%mem-ref-at lens (+ (* t 256) (+ (* (if (< (%mem-ref-at ix i) 15) (%mem-ref-at ix i) 15) 16) (if (< (%mem-ref-at ix (+ i 1)) 15) (%mem-ref-at ix (+ i 1)) 15))))
+                  1)
+            pos))
+        ((= ph 1)
+          (self ix x codes lens o pos i hi t lb (- (%mem-ref-at ix i) 15) (if (< 14 (%mem-ref-at ix i)) lb 0) 2))
+        ((= ph 2)
+          (self ix x codes lens o pos i hi t lb (if (f< (f-ref x i) (i->f 0)) 1 0) (if (< 0 (%mem-ref-at ix i)) 1 0) 3))
+        ((= ph 3)
+          (self ix x codes lens o pos i hi t lb (- (%mem-ref-at ix (+ i 1)) 15) (if (< 14 (%mem-ref-at ix (+ i 1))) lb 0) 4))
+        (#t
+          (self ix x codes lens o pos (+ i 2) hi t lb
+                (if (f< (f-ref x (+ i 1)) (i->f 0)) 1 0) (if (< 0 (%mem-ref-at ix (+ i 1))) 1 0) 0)))))))
+
+; The fours of IX from I to HI written from bit POS of the zeroed bytes at
+; O in count1's table at TAB (256 times 32 or 33): the codeword of the
+; four's bits, then a sign for each 1 (K counts them).  V, N and PH as for
+; %wbig-form.  Answers the bit after.
+(def %wc1-form
+  (lit (fn (self ix x codes lens tab o pos i hi k v n ph)
+    (if (< 0 n)
+      (do (if (= (& (>> v (- n 1)) 1) 1)
+            (%mem-byte-set-at! o (>> pos 3) (+ (& (%mem-byte-ref-at o (>> pos 3)) 255) (>> 128 (& pos 7))))
+            0)
+          (self ix x codes lens tab o (+ pos 1) i hi k v (- n 1) ph))
+      (if (= ph 0)
+        (if (< i hi)
+          (self ix x codes lens tab o pos i hi 0
+                (%mem-ref-at codes (+ tab (+ (* 8 (%mem-ref-at ix i)) (+ (* 4 (%mem-ref-at ix (+ i 1))) (+ (* 2 (%mem-ref-at ix (+ i 2))) (%mem-ref-at ix (+ i 3)))))))
+                (%mem-ref-at lens (+ tab (+ (* 8 (%mem-ref-at ix i)) (+ (* 4 (%mem-ref-at ix (+ i 1))) (+ (* 2 (%mem-ref-at ix (+ i 2))) (%mem-ref-at ix (+ i 3)))))))
+                1)
+          pos)
+        (if (< k 4)
+          (self ix x codes lens tab o pos i hi (+ k 1)
+                (if (f< (f-ref x (+ i k)) (i->f 0)) 1 0) (if (< 0 (%mem-ref-at ix (+ i k))) 1 0) 1)
+          (self ix x codes lens tab o pos (+ i 4) hi 0 0 0 0)))))))
+
+; The CRC-16 the LAME tag uses (polynomial 0x8005, reflected: 0xA001) of
+; bytes I to N of P from C, J the bit of the byte at hand (-1 to take it
+; in).  An exclusive or is A + B - 2(A & B).
+(def %crc16-form
+  (lit (fn (self p i n c j)
+    (if (< i n)
+      (if (< j 0)
+        (self p i n
+              (- (+ c (& (%mem-byte-ref-at p i) 255)) (* 2 (& c (& (%mem-byte-ref-at p i) 255))))
+              0)
+        (if (< j 8)
+          (self p i n
+                (if (= (& c 1) 1)
+                  (- (+ (>> c 1) 40961) (* 2 (& (>> c 1) 40961)))
+                  (>> c 1))
+                (+ j 1))
+          (self p (+ i 1) n c (- 0 1))))
+      c))))
+
+(def %eforms
+  (list %wput-form %eload-form %analysis-form %mdct-form %ealias-form %pow34-form %quant-form
+        %ends-form %rbits-form %c1bits-form %wbig-form %wc1-form %crc16-form))
+(def %epure ())
+(def %ek ())
+(def %ekr (fn (_ i) (Vector ref i %ek)))
+(def %eentry ())
+
+; --- The writing tables --------------------------------------------------------
+
+; Where bit B leads from cell PT of the trees CELLS: its jump, taken again
+; from the cell it lands on while the jump is 250 or more.
+(def %follow
+  (fn (self cells pt b)
+    ((fn (_ j) (if (int< j 250) (int+ pt j) (self cells (int+ pt j) b)))
+     (if (int= b 1) (int& (%word cells pt) 255) (int>> (%word cells pt) 8)))))
+
+; Each table's codewords and their lengths, read off the decoder's trees:
+; words at 256T + 16X + Y for the pair X, Y of table T, and at 256T + V
+; for count1's four bits V (T 32 and 33); tables 17 to 23 and 25 to 31
+; share 16's and 24's tree.  Answers (LENS CODES TI), TI each table's
+; largest value and linbits as words (-1 for tables 4 and 14, which the
+; standard leaves out).
+(def %huffman
+  (fn (_ cells)
+    (def lens (%zeroed (%words 8704)))
+    (def codes (%zeroed (%words 8704)))
+    (def walk
+      (fn (self t pt code len)
+        ((fn (_ c)
+           (if (int= (int>> c 8) 0)
+             ((fn (_ at) (%word! lens at len) (%word! codes at code))
+              (int+ (int* t 256) (if (int< t 32) (int+ (int* (int& (int>> c 4) 15) 16) (int& c 15)) (int& c 15))))
+             (do (self t (%follow cells pt 0) (int* 2 code) (int+ len 1))
+                 (self t (%follow cells pt 1) (int+ (int* 2 code) 1) (int+ len 1)))))
+         (%word cells pt))))
+    (List for-each
+      (fn (_ t) ((fn (_ start) (when (int< 0 start) (walk t (int- start 1) 0 0))) (first (List ref t %table-info))))
+      (lit (1 2 3 5 6 7 8 9 10 11 12 13 15 16 24 32 33)))
+    (List for-each
+      (fn (_ t)
+        ((fn (_ from)
+           (mem-copy (%at (str->ptr lens) (int* (int* t 256) %word-size)) (%at (str->ptr lens) (int* (int* from 256) %word-size)) (int* 256 %word-size))
+           (mem-copy (%at (str->ptr codes) (int* (int* t 256) %word-size)) (%at (str->ptr codes) (int* (int* from 256) %word-size)) (int* 256 %word-size)))
+         (if (int< t 24) 16 24)))
+      (lit (17 18 19 20 21 22 23 25 26 27 28 29 30 31)))
+    ; A table's largest value: the largest X of a pair it codes, or with
+    ; linbits, 15 plus the most they hold.
+    (def largest
+      (fn (_ t)
+        ((fn (self x) (if (int< x 0) -1 (if ((fn (inner y) (if (int< y 0) #f (if (int< 0 (%word lens (int+ (int* t 256) (int+ (int* x 16) y)))) #t (inner (int- y 1))))) 15) x (self (int- x 1)))))
+         15)))
+    (def ti
+      (%wbuf
+        (List flat-map
+          (fn (_ t)
+            ((fn (_ lb)
+               (list (match ((int= t 0) 0) ((int< 0 lb) (int+ 14 (int<< 1 lb))) (#t (largest t))) lb))
+             (List ref 1 (List ref t %table-info))))
+          ((fn (self t acc) (if (int< t 0) acc (self (int- t 1) (pair t acc)))) 31 ()))))
+    (list lens codes ti)))
+
+; The tables writing reads, made the first time: the analysis window C
+; (doubles), the analysis matrix M (64K + I, cos((2K + 1)(I - 16) pi / 64),
+; doubles), each global gain's step to the power -3/4 (2^(-3(G - 210)/16),
+; doubles), and %huffman's three.
+(def %etab ())
+(def %etables!
+  (fn (_)
+    (when (null? %etab)
+      (set! %etab
+        (do
+          (def pi (Float pi))
+          (def cw (%doubles 512))
+          ((fn (self l i) (when (pair? l) (do (%double! cw i (Float / (Float from (first l)) 32)) (self (rest l) (int+ i 1))))) %d-window 0)
+          (def c64 (Vector from-list ((fn (self n acc) (if (int< n 0) acc (self (int- n 1) (pair (Float cos (Float / (Float * pi n) 64)) acc)))) 127 ())))
+          (def mm (%doubles 2048))
+          ((fn (self j)
+             (when (int< j 2048)
+               (%double! mm j (Vector ref (%cos-index (int+ 1024 (int* (int+ (int* 2 (int>> j 6)) 1) (int- (int& j 63) 16))) 128) c64))
+               (self (int+ j 1))))
+           0)
+          (Heap collect)
+          (def invs (%doubles 256))
+          ((fn (self g)
+             (when (int< g 256)
+               (%double! invs g (Float pow (Float from 2) (Float / (Float from (int* -3 (int- g 210))) 16)))
+               (self (int+ g 1))))
+           0)
+          (def h (%huffman (Vector ref 0 (%tables!))))
+          (Heap collect)
+          (Vector of cw mm invs (first h) (List ref 1 h) (List ref 2 h)))))
+    %etab))
+
+; --- The kernels' trial (writing) ------------------------------------------------
+
+; Every writing kernel of K run on values made from SEED, and what each
+; wrote.
+(def %etrial
+  (fn (_ k seed)
+    (def kr (fn (_ i) (Vector ref i k)))
+    (def tb (%tables!))
+    (def et (%etables!))
+    (def src (%zeroed (str-make 2401)))
+    ((fn (self i x) (when (int< i 2400) (do (mem-set (%at (str->ptr src) i) (int& (int>> x 7) 255) 1) (self (int+ i 1) (int& (int+ (int* x 1103515245) seed) 2147483647)))))
+     0 seed)
+    (def o (%zeroed (str-make 129)))
+    (def put-end ((kr 0) (%addr o) 3 46341 17))
+    (def sig (%zeroed (%doubles 1200)))
+    ((kr 1) (%addr src) (%addr sig) 0 1200)
+    (def y (%doubles 64))
+    (def sub (%doubles 576))
+    ((kr 2) (%addr sig) 520 (%addr (Vector ref 0 et)) (%addr (Vector ref 1 et)) (%addr y) (%addr sub) 0 0 0 (%bits 0) 0 0)
+    (def xr (%doubles 576))
+    ((kr 3) (%addr sub) (%addr sub) (%addr (Vector ref 4 tb)) (%addr (Vector ref 6 tb)) (%addr xr) (%bits %mdct-scale) 0 0 0 (%bits 0))
+    ((kr 4) (%addr xr) (%addr (Vector ref 3 tb)) 1 0 (%bits 0) (%bits 0) 0)
+    (def x34 (%doubles 576))
+    ((kr 5) (%addr xr) (%addr x34) 0 (%bits 0) 0)
+    (def ix (%zeroed (%words 580)))
+    (def mx ((kr 6) (%addr x34) (%addr ix) (%addr (Vector ref 2 et)) 170 %adj 0 0 (%bits 0) 0))
+    (def endw (%words 1))
+    (def bv2 ((kr 7) (%addr ix) 576 0 (%addr endw)))
+    (def tbits (%zeroed (%words 32)))
+    ((kr 8) (%addr ix) (%addr (Vector ref 3 et)) (%addr (Vector ref 5 et)) (%addr tbits) 0 bv2 0 (%word ix 0) (%word ix 1))
+    (def c1 (%zeroed (%words 2)))
+    ((kr 9) (%addr ix) (%addr (Vector ref 3 et)) (%addr c1) bv2 (%word endw 0))
+    (def w (%zeroed (str-make 2049)))
+    (def p1 ((kr 10) (%addr ix) (%addr xr) (%addr (Vector ref 4 et)) (%addr (Vector ref 3 et)) (%addr w) 5 0 bv2 23 5 0 0 0))
+    (def p2 ((kr 11) (%addr ix) (%addr xr) (%addr (Vector ref 4 et)) (%addr (Vector ref 3 et)) 8192 (%addr w) p1 bv2 (%word endw 0) 0 0 0 0))
+    (def crc ((kr 12) (%addr src) 0 200 0 -1))
+    (list put-end (%bytes-of o 8) (%dvalues sig 40) (%dvalues sub 576) (%dvalues xr 576) (%dvalues x34 64) mx (%wvalues ix 576)
+          bv2 (%word endw 0) (%wvalues tbits 32) (%wvalues c1 2) p1 p2 (%bytes-of w 256) crc)))
+
+(def %eagrees?
+  (fn (_ engine) (equal? (%etrial (Vector from-list %epure) 12345) (%etrial (Vector from-list engine) 12345))))
+
+; The writing kernels: compiled the first time a sound is written, where
+; the toolchain has a backend and they agree; pure where it has none.
+(def %ewriting!
+  (fn (_)
+    (when (null? %epure)
+      (set! %epure (List map word-form-pure %eforms))
+      (set! %ek (Vector from-list %epure)))
+    (guard (_ ())
+      (when (null? %eentry)
+        (set! %eentry
+          (Compiled make-on-demand (lit mp3-encode) %epure
+            (fn (_)
+              (import x/tool/word-form-jit)
+              ((prim-ref (lit word-form) (lit jit-make)) %eforms %eagrees?))
+            (fn (_ ks) (set! %ek (Vector from-list ks))))))
+      ((fn (_ entry) (when (eq? (entry state) (lit interpreted)) (entry compile!))) %eentry))))
+
+; --- The encoder ---------------------------------------------------------------
+
+; The MDCT's factor, 2/18: the decoder's IMDCT sums without one, and its
+; windowed halves overlapped give back the samples at that factor.
+(def %mdct-scale (Float / (Float from 1) 9))
+
+; The rounding the ISO reference encoder adds before cutting to an
+; integer: nint(v - 0.0946) is v + 0.4054 rounded down.
+(def %adj (%bits (Float from "0.4054")))
+
+; The samples this encoder's transform lags by, besides the decoder's
+; 529: the LAME tag's delay.  Measured: an impulse at frame 10000, decoded
+; by FFmpeg with no delay cut, peaks at 11057.
+(def %delay 528)
+
+; The bits the pairs of IX from LO to HI take in the table that takes
+; fewest: (TABLE . BITS), (0 . 0) when there are none.
+(def %region-best
+  (fn (_ s lo hi)
+    (if (int< lo hi)
+      (do
+        (def et (Vector ref 1 s))
+        (def ix (Vector ref 7 s))
+        (def tbits (Vector ref 8 s))
+        (mem-set (str->ptr tbits) 0 (int* 32 %word-size))
+        ((%ekr 8) (%addr ix) (%addr (Vector ref 3 et)) (%addr (Vector ref 5 et)) (%addr tbits) lo hi 0 (%word ix lo) (%word ix (int+ lo 1)))
+        ((fn (self t best bb)
+           (if (int< t 32)
+             ((fn (_ b) (if (int< b bb) (self (int+ t 1) t b) (self (int+ t 1) best bb))) (%word tbits t))
+             (pair best bb)))
+         0 0 1073741824))
+      (pair 0 0))))
+
+; The bits a granule takes at global gain G, -1 when a line is past what
+; the tables code; the layout found goes to S 13: 0 where the big values
+; end, 1 where the values end, 2 and 3 region0_count and region1_count, 4
+; and 5 where regions 0 and 1 end, 6 to 8 their tables, 9 count1's table
+; (0 A, 1 B), 10 the bits, 11 G.  The regions split the big values' bands
+; in thirds.
+(def %count
+  (fn (_ s g)
+    (def et (Vector ref 1 s))
+    (def ix (Vector ref 7 s))
+    (def mx ((%ekr 6) (%addr (Vector ref 6 s)) (%addr ix) (%addr (Vector ref 2 et)) g %adj 0 0 (%bits 0) 0))
+    (if (int< 8206 mx) -1
+      (do
+        (def endw (Vector ref 11 s))
+        (def bv2 ((%ekr 7) (%addr ix) 576 0 (%addr endw)))
+        (def end (%word endw 0))
+        (def bands (Vector ref 12 s))
+        (def nb ((fn (self b) (if (if (int< b 22) (int< (Vector ref b bands) bv2) #f) (self (int+ b 1)) b)) 0))
+        (def third (int/ (int+ nb 2) 3))
+        (def r0c (%max 0 (%min 15 (int- third 1))))
+        (def r1c (%max 0 (%min 7 (int- third 1))))
+        (def r0end (%min bv2 (Vector ref (%min 22 (int+ r0c 1)) bands)))
+        (def r1end (%min bv2 (Vector ref (%min 22 (int+ (int+ r0c r1c) 2)) bands)))
+        (def a (%region-best s 0 r0end))
+        (def b (%region-best s r0end r1end))
+        (def c (%region-best s r1end bv2))
+        (def c1 (Vector ref 9 s))
+        (%word! c1 0 0)
+        (%word! c1 1 0)
+        ((%ekr 9) (%addr ix) (%addr (Vector ref 3 et)) (%addr c1) bv2 end)
+        (def c1b (%word c1 1))
+        (def c1sel (if (int< c1b (%word c1 0)) 1 0))
+        (def bits (int+ (int+ (rest a) (rest b)) (int+ (rest c) (if (int= c1sel 1) c1b (%word c1 0)))))
+        (def lay (Vector ref 13 s))
+        (List for-each (fn (_ iv) (%word! lay (first iv) (rest iv)))
+          (list (pair 0 bv2) (pair 1 end) (pair 2 r0c) (pair 3 r1c) (pair 4 r0end) (pair 5 r1end)
+                (pair 6 (first a)) (pair 7 (first b)) (pair 8 (first c)) (pair 9 c1sel) (pair 10 bits) (pair 11 g)))
+        bits))))
+
+; The least global gain whose granule fits BUDGET bits, found by halving
+; (a coarser gain never takes more), its layout left at S 13.
+(def %search!
+  (fn (_ s budget)
+    (def fits (fn (_ g) ((fn (_ b) (if (int< b 0) #f (not (int< budget b)))) (%count s g))))
+    (def g ((fn (self lo hi) (if (int< lo hi) ((fn (_ mid) (if (fits mid) (self lo mid) (self (int+ mid 1) hi))) (int>> (int+ lo hi) 1)) lo)) 0 255))
+    (%count s g)
+    g))
+
+; The granule of 576 samples from BASE of the signal: analysed into S 5
+; and |x|^(3/4) into S 6.
+(def %analyse!
+  (fn (_ s base)
+    (def tb (Vector ref 0 s))
+    (def et (Vector ref 1 s))
+    (def sub (Vector ref 3 s))
+    (def prev (Vector ref 4 s))
+    (def xr (Vector ref 5 s))
+    ((%ekr 2) (%addr (Vector ref 2 s)) base (%addr (Vector ref 0 et)) (%addr (Vector ref 1 et)) (%addr (Vector ref 10 s)) (%addr sub) 0 0 0 (%bits 0) 0 0)
+    ((%ekr 3) (%addr prev) (%addr sub) (%addr (Vector ref 4 tb)) (%addr (Vector ref 6 tb)) (%addr xr) (%bits %mdct-scale) 0 0 0 (%bits 0))
+    (mem-copy (str->ptr prev) (str->ptr sub) (int* 576 8))
+    ((%ekr 4) (%addr xr) (%addr (Vector ref 3 tb)) 1 0 (%bits 0) (%bits 0) 0)
+    ((%ekr 5) (%addr xr) (%addr (Vector ref 6 s)) 0 (%bits 0) 0)))
+
+; The granule S 13 lays out written from bit POS of the main data MD:
+; the three regions, then the fours.  Answers the bit after.
+(def %write-granule!
+  (fn (_ s md pos)
+    (def et (Vector ref 1 s))
+    (def ix (Vector ref 7 s))
+    (def xr (Vector ref 5 s))
+    (def lay (Vector ref 13 s))
+    (def big
+      (fn (_ pos lo hi t)
+        (if (int< lo hi)
+          ((%ekr 10) (%addr ix) (%addr xr) (%addr (Vector ref 4 et)) (%addr (Vector ref 3 et)) (%addr md) pos lo hi t (List ref 1 (List ref t %table-info)) 0 0 0)
+          pos)))
+    (def p1 (big pos 0 (%word lay 4) (%word lay 6)))
+    (def p2 (big p1 (%word lay 4) (%word lay 5) (%word lay 7)))
+    (def p3 (big p2 (%word lay 5) (%word lay 0) (%word lay 8)))
+    ((%ekr 11) (%addr ix) (%addr xr) (%addr (Vector ref 4 et)) (%addr (Vector ref 3 et)) (int* 256 (int+ 32 (%word lay 9))) (%addr md) p3 (%word lay 0) (%word lay 1) 0 0 0 0)))
+
+; A granule's side information (section 2.4.1.7, one channel, long
+; blocks, no scalefactors) from bit POS of O.  Answers the bit after.
+(def %put-side!
+  (fn (_ o pos lay)
+    (List fold (fn (_ p vn) ((%ekr 0) (%addr o) p (first vn) (rest vn))) pos
+      (list (pair (%word lay 10) 12) (pair (int>> (%word lay 0) 1) 9) (pair (%word lay 11) 8) (pair 0 4) (pair 0 1)
+            (pair (%word lay 6) 5) (pair (%word lay 7) 5) (pair (%word lay 8) 5)
+            (pair (%word lay 2) 4) (pair (%word lay 3) 3) (pair 0 1) (pair 0 1) (pair (%word lay 9) 1)))))
+
+; The ID3v2.4 tag holding LOOP and ROOT as TXXX frames (ISO-8859-1):
+; (BUF . LEN), LEN 0 when both are nil.
+(def %id3
+  (fn (_ loop root)
+    (def notes
+      (List append
+        (if (null? loop) ()
+          (list (pair "LOOPSTART" (Str8 str (first loop))) (pair "LOOPLENGTH" (Str8 str (int- (List ref 1 loop) (first loop))))))
+        (if (null? root) () (list (pair "ROOT" (Str8 str root))))))
+    (if (null? notes) (pair "" 0)
+      (do
+        (def sizes (List map (fn (_ n) (int+ 2 (int+ (str-byte-len (first n)) (str-byte-len (rest n))))) notes))
+        (def total (List fold (fn (_ a sz) (int+ a (int+ 10 sz))) 0 sizes))
+        (def b (%zeroed (str-make (int+ 11 total))))
+        (def p (str->ptr b))
+        (def put-text! (fn (_ at s) (mem-copy (%at p at) (str->ptr s) (str-byte-len s)) (int+ at (str-byte-len s))))
+        (def put-size! (fn (_ at n) ((fn (self k) (when (int< k 4) (do (mem-set (%at p (int+ at k)) (int& (int>> n (int* 7 (int- 3 k))) 127) 1) (self (int+ k 1))))) 0)))
+        (put-text! 0 "ID3")
+        (mem-set (%at p 3) 4 1)
+        (put-size! 6 total)
+        (List fold
+          (fn (_ at nz)
+            (def n (first nz))
+            (put-text! at "TXXX")
+            (put-size! (int+ at 4) (rest nz))
+            (put-text! (int+ (int+ at 11) (int+ (str-byte-len (first n)) 1)) (rest n))
+            (put-text! (int+ at 11) (first n))
+            (int+ at (int+ 10 (rest nz))))
+          10 (List map (fn (_ i) (pair (List ref i notes) (List ref i sizes))) ((fn (self i acc) (if (int< i 0) acc (self (int- i 1) (pair i acc)))) (int- (List length notes) 1) ())))
+        (pair b (int+ 10 total))))))
+
+(def %be32!
+  (fn (_ p at v)
+    ((fn (self k) (when (int< k 4) (do (mem-set (%at p (int+ at k)) (int& (int>> v (int* 8 (int- 3 k))) 255) 1) (self (int+ k 1))))) 0)))
+
+; The Info frame at AT of OUT, LEN bytes for N audio frames and BYTES
+; bytes from it to the file's end: Xing's header with the frames, bytes,
+; a table of contents (a constant rate: entry I is 256I / 100) and no
+; quality, then the LAME tag (revision 0, a constant rate, KBPS, DELAY and
+; PAD) with the CRC-16 of the audio frames and, last, of the frame before
+; the CRC.
+(def %info!
+  (fn (_ out at len n bytes kbps hdr delay pad music-crc)
+    (def p (%at (str->ptr out) at))
+    (List for-each (fn (_ iv) (mem-set (%at p (first iv)) (rest iv) 1))
+      (list (pair 0 255) (pair 1 251) (pair 2 (first hdr)) (pair 3 (rest hdr))))
+    (mem-copy (%at p 21) (str->ptr "Info") 4)
+    (%be32! p 25 15)
+    (%be32! p 29 n)
+    (%be32! p 33 bytes)
+    ((fn (self i) (when (int< i 100) (do (mem-set (%at p (int+ 37 i)) (int/ (int* 256 i) 100) 1) (self (int+ i 1))))) 0)
+    (def lame 141)
+    (mem-copy (%at p lame) (str->ptr "audio/mp3") 9)
+    (mem-set (%at p (int+ lame 9)) 1 1)
+    (mem-set (%at p (int+ lame 20)) (%min kbps 255) 1)
+    (mem-set (%at p (int+ lame 21)) (int>> delay 4) 1)
+    (mem-set (%at p (int+ lame 22)) (int+ (int<< (int& delay 15) 4) (int>> pad 8)) 1)
+    (mem-set (%at p (int+ lame 23)) (int& pad 255) 1)
+    (%be32! p (int+ lame 28) bytes)
+    (mem-set (%at p (int+ lame 32)) (int>> music-crc 8) 1)
+    (mem-set (%at p (int+ lame 33)) (int& music-crc 255) 1)
+    ((fn (_ c) (mem-set (%at p (int+ lame 34)) (int>> c 8) 1) (mem-set (%at p (int+ lame 35)) (int& c 255) 1))
+     ((%ekr 12) (ptr->int p) 0 (int+ lame 34) 0 -1))))
+
+; The file for FRAMES frames at RATE of the 16-bit PCM in buffer PCM, with
+; LOOP and ROOT, at KBPS: (BUF 0 LEN).
+(def %encode
+  (fn (_ rate frames pcm loop root kbps)
+    (%ewriting!)
+    (def tb (%tables!))
+    (def et (%etables!))
+    (def ri ((fn (self i l) (if (int= (first l) rate) i (self (int+ i 1) (rest l)))) 0 %rates))
+    (def bi ((fn (self i l) (if (int= (first l) kbps) i (self (int+ i 1) (rest l)))) 0 %kbps))
+    (def n (int/ (int+ (int+ frames (int+ %delay 529)) 1151) 1152))
+    (def pad (int- (int- (int* n 1152) %delay) frames))
+    ; Each frame's length: 144000 KBPS / RATE bytes, and a padding byte
+    ; whenever the remainders add up past RATE.
+    (def whole (int/ (int* 144000 kbps) rate))
+    (def rem (int- (int* 144000 kbps) (int* whole rate)))
+    (def flen (%words n))
+    ((fn (self f acc) (when (int< f n) ((fn (_ a) (%word! flen f (if (int< a rate) whole (int+ whole 1))) (self (int+ f 1) (if (int< a rate) a (int- a rate)))) (int+ acc rem)))) 0 0)
+    (def tag (%id3 loop root))
+    (def taglen (rest tag))
+    ; The Info frame's bit rate: the stream's, or the least whose frame
+    ; holds Xing's header and the LAME tag (177 bytes) where the stream's
+    ; does not.
+    (def ibi ((fn (self i l) (if (if (int< i bi) #f (not (int< (int/ (int* 144000 (first l)) rate) 177))) i (self (int+ i 1) (rest l)))) 0 %kbps))
+    (def ilen (int/ (int* 144000 (List ref ibi %kbps)) rate))
+    (def at0 (int+ taglen ilen))
+    (def total ((fn (self f a) (if (int< f n) (self (int+ f 1) (int+ a (%word flen f))) a)) 0 at0))
+    (def out (%zeroed (str-make (int+ total 1))))
+    (mem-copy (str->ptr out) (str->ptr (first tag)) taglen)
+    (def md (%zeroed (str-make (int+ total 1))))
+    (def sig (%zeroed (%doubles (int+ (int* n 1152) 1024))))
+    ((%ekr 1) (%addr pcm) (int+ (%addr sig) (int* 512 8)) 0 frames)
+    (def s
+      (Vector of tb et sig (%doubles 576) (%zeroed (%doubles 576)) (%doubles 576) (%doubles 576) (%zeroed (%words 580))
+                 (%words 32) (%words 2) (%doubles 64) (%words 1) (Vector from-list (first (List ref ri %bands))) (%zeroed (%words 12))))
+    (def lay (Vector ref 13 s))
+    (def b2 (fn (_ pad?) (int+ (int<< bi 4) (int+ (int<< ri 2) (if pad? 2 0)))))
+    ((fn (self f at pp e)
+       (when (int< f n)
+         (when (int= (int& f 15) 0) (Heap collect))
+         (def len (%word flen f))
+         (def payload (int- len 21))
+         (def e2 (%max e (int- pp 511)))
+         (def r (int- pp e2))
+         (def avail (int* 8 (int+ payload r)))
+         (def mean (int* 4 payload))
+         (def o (%at (str->ptr out) at))
+         (mem-set o 255 1)
+         (mem-set (%at o 1) 251 1)
+         (mem-set (%at o 2) (b2 (int< whole len)) 1)
+         (mem-set (%at o 3) 192 1)
+         (def side (int+ 32 (int* 8 at)))
+         (def sp ((%ekr 0) (%addr out) side r 9))
+         (def sp2 ((%ekr 0) (%addr out) sp 0 9))
+         (def start (int* 8 e2))
+         (%analyse! s (int+ 512 (int* 1152 f)))
+         (%search! s (%min 4095 (int+ mean (int* 8 r))))
+         (def p1 (%write-granule! s md start))
+         (unless (int= (int- p1 start) (%word lay 10)) (%fail "a granule's bits miscounted"))
+         (def sp3 (%put-side! out sp2 lay))
+         (%analyse! s (int+ 512 (int+ (int* 1152 f) 576)))
+         (%search! s (%min 4095 (int- avail (int- p1 start))))
+         (def p2 (%write-granule! s md p1))
+         (unless (int= (int- p2 p1) (%word lay 10)) (%fail "a granule's bits miscounted"))
+         (%put-side! out sp3 lay)
+         (self (int+ f 1) (int+ at len) (int+ pp payload) (int>> (int+ p2 7) 3))))
+     0 at0 0 0)
+    ; Each frame's share of the main data, once every frame's is written.
+    ((fn (self f at pp)
+       (when (int< f n)
+         (mem-copy (%at (str->ptr out) (int+ at 21)) (%at (str->ptr md) pp) (int- (%word flen f) 21))
+         (self (int+ f 1) (int+ at (%word flen f)) (int+ pp (int- (%word flen f) 21)))))
+     0 at0 0)
+    (def music-crc ((%ekr 12) (int+ (%addr out) at0) 0 (int- total at0) 0 -1))
+    (%info! out taglen ilen n (int- total taglen) kbps (pair (int+ (int<< ibi 4) (int<< ri 2)) 192) %delay pad music-crc)
+    (Heap collect)
+    (list out 0 total)))
 
 (def-class Mp3 ()
-  (doc "MPEG-1 Layer III files read in pure x-lang: any bit rate at 32, 44.1 or 48 kHz, one or two channels, long, short and mixed blocks, middle/side and intensity stereo, as one channel of signed 16-bit samples for x/audio/mixer, as (Wav decode) answers."
+  (doc "MPEG-1 Layer III files read and written in pure x-lang: any bit rate at 32, 44.1 or 48 kHz, one or two channels, long, short and mixed blocks, middle/side and intensity stereo, read as one channel of signed 16-bit samples for x/audio/mixer, as (Wav decode) answers; encode writes one channel at a constant bit rate."
     (example "(do (import x/codec/bytes) (def r (Bytes of-hex \"fffb14c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\")) (Mp3 format (first r) 0 (List ref 2 r)))" "(48000 1 1152)")
-    (see decode))
+    (see decode encode))
   (static
     (method format (self (param s STRING "Bytes holding an MP3 file")
                          . (param span INTEGER "START, then LENGTH: which bytes of s; default all of s"))
@@ -1598,13 +2322,44 @@
       (list (List ref (List ref 2 fr) %rates) (List ref 3 fr) (List ref 5 fr)))
     (method decode (self (param s STRING "Bytes holding an MP3 file")
                          . (param span INTEGER "START, then LENGTH, as for format"))
-      (doc "The sound as one channel: each frame the mean of its channels times 32768, rounded down and held to -32768 to 32767, signed, little-endian, the form (Mixer sample!) takes, cut to the encoder's delay and padding when a LAME tag names them. MP3 names no loop or root note, so both are nil. Raises a label 'value naming what is wrong with a file that is not MPEG-1 Layer III."
-        (returns LIST "(RATE FRAMES PCM LOOP ROOT): PCM a buffer of FRAMES x 2 bytes; LOOP and ROOT nil")
+      (doc "The sound as one channel: each frame the mean of its channels times 32768, rounded down and held to -32768 to 32767, signed, little-endian, the form (Mixer sample!) takes, cut to the encoder's delay and padding when a LAME tag names them. The loop is (START END) from an ID3v2 tag's TXXX frames LOOPSTART and LOOPLENGTH, and the root note its TXXX frame ROOT, as (Mp3 encode) writes them; either is nil when the file has none, or one that does not fit the sound. Raises a label 'value naming what is wrong with a file that is not MPEG-1 Layer III."
+        (returns LIST "(RATE FRAMES PCM LOOP ROOT): PCM a buffer of FRAMES x 2 bytes, LOOP (START END) or nil, ROOT 0 to 127 or nil")
         (example "(guard (e (Err label e)) (Mp3 decode \"not a frame at all, too short\"))" "'value"))
       (def sp (%span s span))
-      (def r (%run (%at (str->ptr s) (first sp)) (first (rest sp))))
-      (list (first r) (List ref 1 r) (List ref 2 r) () ()))))
+      (def p (%at (str->ptr s) (first sp)))
+      (def r (%run p (first (rest sp))))
+      (def notes (%notes p (first (rest sp))))
+      (def start (first notes))
+      (def span2 (List ref 1 notes))
+      (def root (List ref 2 notes))
+      (list (first r) (List ref 1 r) (List ref 2 r)
+            (if (if (number? start) (if (number? span2) (if (int< 0 span2) (not (int< (List ref 1 r) (int+ start span2))) #f) #f) #f) (list start (int+ start span2)) ())
+            (if (if (number? root) (int< root 128) #f) root ())))
+    (method encode (self (param rate INTEGER "Frames a second: 32000, 44100 or 48000")
+                         (param frames INTEGER "How many frames")
+                         (param pcm STRING "A buffer of FRAMES x 2 bytes: one channel of signed 16-bit little-endian samples")
+                         (param loop LIST "(START END), END past the loop's last frame, or nil")
+                         (param root ANY "The MIDI note the sound is at, 0 to 127, or nil")
+                         . (param opts SYMBOL "'bitrate KBPS, a Layer III rate from 32 to 320 (default 96)"))
+      (doc "An MPEG-1 Layer III file holding the sound decode answers: one channel at a constant bit rate, long blocks, one global gain a granule the least that fits its bits, the bit reservoir carrying what a granule leaves to the next, after an Info frame whose LAME tag names the encoder's delay and padding, so that decode gives back exactly FRAMES frames.  A loop or root note goes in an ID3v2.4 tag as TXXX frames LOOPSTART, LOOPLENGTH and ROOT, which decode reads back.  Raises a label 'value for a rate other than 32000, 44100 or 48000, frames below 0, a loop outside the frames, a root outside 0 to 127, a bit rate Layer III has not, or another option: the samples are 16-bit, and 'float is refused."
+        (returns LIST "The file's bytes, a region (BUF 0 LEN)"))
+      (unless (if (int= rate 44100) #t (if (int= rate 48000) #t (int= rate 32000))) (%fail "a rate other than 32000, 44100 or 48000"))
+      (when (int< frames 0) (%fail "frames below 0"))
+      (unless (null? loop)
+        (unless (if (int< -1 (first loop)) (if (int< (first loop) (first (rest loop))) (not (int< frames (first (rest loop)))) #f) #f)
+          (%fail "a loop outside the frames")))
+      (unless (null? root)
+        (unless (if (int< -1 root) (int< root 128) #f) (%fail "a root note outside 0 to 127")))
+      (def kbps
+        (match
+          ((null? opts) 96)
+          ((if (eq? (first opts) (lit bitrate)) (if (pair? (rest opts)) (null? (rest (rest opts))) #f) #f)
+            ((fn (_ v) (if (if (number? v) (if (int< 0 v) (List any? (fn (_ k) (int= k v)) %kbps) #f) #f) v (%fail "a bit rate other than 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256 or 320")))
+             (first (rest opts))))
+          ((eq? (first opts) (lit float)) (%fail "an option 'float: the encoder takes 16-bit samples"))
+          (#t (%fail "an option other than 'bitrate KBPS"))))
+      (%encode rate frames pcm loop root kbps))))
 
 (doc (provide audio/mp3 Mp3)
   (example "(do (import x/codec/bytes) (let ((r (Bytes of-hex \"fffb14c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\"))) (Mp3 format (first r) 0 (List ref 2 r))))" "(48000 1 1152)")
-  "MPEG-1 Layer III files read in pure x-lang: (Mp3 decode s) answers the sound as one channel of signed 16-bit samples, as (Wav decode) does, and (Mp3 format s) its rate, channels and frames.")
+  "MPEG-1 Layer III files read and written in pure x-lang: (Mp3 decode s) answers the sound as one channel of signed 16-bit samples, as (Wav decode) does, (Mp3 format s) its rate, channels and frames, and (Mp3 encode rate frames pcm loop root) a file holding such a sound.")
