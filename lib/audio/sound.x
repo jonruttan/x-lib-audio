@@ -79,12 +79,29 @@
       (def k (%kind s at len))
       (def from (int+ at (List ref 1 k)))
       (def n (int- len (List ref 1 k)))
+      ; Each import starts its own line: the linter reads the imports a
+      ; file makes from the lines that open with one.
       (match
-        ((eq? (first k) (lit wav)) (do (import x/codec/wav) (Wav decode s from n)))
-        ((eq? (first k) (lit aiff)) (do (import audio/aiff) (Aiff decode s from n)))
-        ((eq? (first k) (lit flac)) (do (import audio/flac) (Flac decode s from n)))
-        ((eq? (first k) (lit vorbis)) (do (import audio/vorbis) (Vorbis decode s from n)))
-        (#t (do (import audio/mp3) (Mp3 decode s from n)))))))
+        ((eq? (first k) (lit wav))
+          (do
+            (import x/codec/wav)
+            (Wav decode s from n)))
+        ((eq? (first k) (lit aiff))
+          (do
+            (import audio/aiff)
+            (Aiff decode s from n)))
+        ((eq? (first k) (lit flac))
+          (do
+            (import audio/flac)
+            (Flac decode s from n)))
+        ((eq? (first k) (lit vorbis))
+          (do
+            (import audio/vorbis)
+            (Vorbis decode s from n)))
+        (#t
+          (do
+            (import audio/mp3)
+            (Mp3 decode s from n)))))))
 
 (doc (provide audio/sound Sound)
   (example "(Sound kind \"OggS\" 0 4)" "'vorbis")
